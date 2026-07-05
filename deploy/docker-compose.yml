@@ -1,9 +1,10 @@
 version: "3.9"
 
-# 5-node HydraCache cluster with static membership (M2). Every node is
-# built from the same image and given the full peer list via -peers, so
-# each one builds an identical consistent-hash ring and can forward
-# requests to whichever peer actually owns a given key.
+# 5-node HydraCache cluster with static membership (M2), gossip failure
+# detection (M4), and RF=3 replication/quorum (M6). Every node is built
+# from the same image and given the full peer list via -peers, so each
+# one builds an identical consistent-hash ring and can forward requests
+# to whichever peer actually owns a given key.
 #
 # Usage:
 #   docker compose -f deploy/docker-compose.yml up --build
@@ -12,6 +13,9 @@ version: "3.9"
 # Try it from the host once it's up:
 #   printf '*3\r\n$3\r\nSET\r\n$3\r\nfoo\r\n$3\r\nbar\r\n' | nc localhost 7001
 #   printf '*2\r\n$3\r\nGET\r\n$3\r\nfoo\r\n'             | nc localhost 7003   # different node, same answer
+#
+# Dashboard: open http://localhost:8000 (already defaults to the ports
+# below). Rate limiter demo: curl -H "X-API-Key: alice" http://localhost:8090/api/hello
 
 x-node: &node
   build:
@@ -31,8 +35,10 @@ services:
       - "-advertise-addr=node-1:7000"
       - "-peers=node-1:7000,node-2:7000,node-3:7000,node-4:7000,node-5:7000"
       - "-node-id=1"
+      - "-admin-addr=0.0.0.0:8080"
     ports:
       - "7001:7000"
+      - "8081:8080"
 
   node-2:
     <<: *node
@@ -42,8 +48,10 @@ services:
       - "-advertise-addr=node-2:7000"
       - "-peers=node-1:7000,node-2:7000,node-3:7000,node-4:7000,node-5:7000"
       - "-node-id=2"
+      - "-admin-addr=0.0.0.0:8080"
     ports:
       - "7002:7000"
+      - "8082:8080"
 
   node-3:
     <<: *node
@@ -53,8 +61,10 @@ services:
       - "-advertise-addr=node-3:7000"
       - "-peers=node-1:7000,node-2:7000,node-3:7000,node-4:7000,node-5:7000"
       - "-node-id=3"
+      - "-admin-addr=0.0.0.0:8080"
     ports:
       - "7003:7000"
+      - "8083:8080"
 
   node-4:
     <<: *node
@@ -64,8 +74,10 @@ services:
       - "-advertise-addr=node-4:7000"
       - "-peers=node-1:7000,node-2:7000,node-3:7000,node-4:7000,node-5:7000"
       - "-node-id=4"
+      - "-admin-addr=0.0.0.0:8080"
     ports:
       - "7004:7000"
+      - "8084:8080"
 
   node-5:
     <<: *node
@@ -75,5 +87,30 @@ services:
       - "-advertise-addr=node-5:7000"
       - "-peers=node-1:7000,node-2:7000,node-3:7000,node-4:7000,node-5:7000"
       - "-node-id=5"
+      - "-admin-addr=0.0.0.0:8080"
     ports:
       - "7005:7000"
+      - "8085:8080"
+
+  ratelimiter:
+    build:
+      context: ..
+      dockerfile: deploy/ratelimiter.Dockerfile
+    command:
+      - "-addr=0.0.0.0:8090"
+      - "-cache-addr=node-1:7000"
+      - "-capacity=10"
+      - "-refill-per-second=2"
+    ports:
+      - "8090:8090"
+    depends_on:
+      - node-1
+
+  dashboard:
+    image: python:3-alpine
+    working_dir: /web
+    volumes:
+      - ../web/dashboard:/web:ro
+    command: ["python", "-m", "http.server", "8000"]
+    ports:
+      - "8000:8000"

@@ -1,11 +1,11 @@
 // Command hydracache runs a single HydraCache cluster node.
 //
-// M6 status: tunable quorum consistency (SET ... W n / GET ... R n) with
-// read repair, versioned tombstoned deletes, and hinted handoff on top
-// of M4's gossip failure detection and M5's rebalancing. Default
-// replication factor is 3, per PLAN.md's staged RF=2 (M3) -> RF=3 (M6)
-// plan — R+W>N=3 (e.g. R=2,W=2) now gives a real quorum overlap
-// guarantee. See PLAN.md for the full milestone schedule.
+// M7 status: adds SETNX/CAS (backing the ratelimiter demo app, see
+// cmd/ratelimiter) and an optional admin HTTP endpoint (-admin-addr) for
+// the dashboard to poll, on top of M6's tunable quorum consistency,
+// read repair, tombstoned deletes, and hinted handoff, M5's rebalancing,
+// and M4's gossip failure detection. See PLAN.md for the full milestone
+// schedule.
 package main
 
 import (
@@ -38,6 +38,7 @@ func main() {
 	replicationFactor := flag.Int("replication-factor", 3, "number of distinct nodes each key is stored on (1 = no replication)")
 	maxBytes := flag.Int64("max-bytes", 64<<20, "approximate total cache capacity in bytes")
 	nodeID := flag.Uint("node-id", 0, "this node's id, used to stamp write versions")
+	adminAddr := flag.String("admin-addr", "", "HTTP admin/status address for the dashboard to poll (empty = disabled)")
 	showVersion := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
 
@@ -58,6 +59,15 @@ func main() {
 	go s.RunSweeper(ctx)
 
 	srv := server.New(transport.NewTCP(), *addr, s)
+
+	if *adminAddr != "" {
+		go func() {
+			if err := srv.ServeAdminHTTP(ctx, *adminAddr); err != nil {
+				log.Printf("admin HTTP server exited: %v", err)
+			}
+		}()
+		log.Printf("admin HTTP status endpoint on http://%s/status", *adminAddr)
+	}
 
 	if *peers == "" {
 		log.Printf("hydracache %s listening on %s (standalone, no ring, capacity=%d bytes)", version, *addr, *maxBytes)

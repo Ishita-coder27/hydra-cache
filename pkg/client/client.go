@@ -112,6 +112,43 @@ func (c *Client) Delete(key string) error {
 	return replyToError(reply)
 }
 
+// SetNX sets val under key only if key does not currently exist,
+// returning whether it applied. ttl <= 0 means no expiry.
+func (c *Client) SetNX(key string, val []byte, ttl time.Duration) (bool, error) {
+	args := [][]byte{[]byte("SETNX"), []byte(key), val}
+	if ttl > 0 {
+		args = append(args, []byte("EX"), []byte(fmt.Sprintf("%d", int64(ttl/time.Second))))
+	}
+	reply, err := c.roundTrip(args...)
+	if err != nil {
+		return false, err
+	}
+	if reply.Type == protocol.ReplyError {
+		return false, errors.New("client: " + reply.Str)
+	}
+	return reply.Int == 1, nil
+}
+
+// CompareAndSwap atomically replaces key's value with newVal only if its
+// current value equals expected exactly, returning whether it applied.
+// ttl <= 0 means no expiry. See internal/server's CAS docs for the scope
+// of this guarantee: atomic on whichever node coordinates it, not a
+// cross-replica consensus primitive.
+func (c *Client) CompareAndSwap(key string, expected, newVal []byte, ttl time.Duration) (bool, error) {
+	args := [][]byte{[]byte("CAS"), []byte(key), expected, newVal}
+	if ttl > 0 {
+		args = append(args, []byte("EX"), []byte(fmt.Sprintf("%d", int64(ttl/time.Second))))
+	}
+	reply, err := c.roundTrip(args...)
+	if err != nil {
+		return false, err
+	}
+	if reply.Type == protocol.ReplyError {
+		return false, errors.New("client: " + reply.Str)
+	}
+	return reply.Int == 1, nil
+}
+
 // TTL returns the remaining time-to-live for key. It returns ErrNotFound if
 // the key does not exist; a returned duration of -1 (with nil error) means
 // the key exists but has no expiry set — matching store.Store.TTL.

@@ -327,6 +327,10 @@ func (srv *Server) dispatch(ctx context.Context, w *bufio.Writer, cmd *protocol.
 				return srv.setAndReplicate(w, cmd.Args, replicas)
 			case "DEL":
 				return srv.delAndReplicate(w, cmd.Args, replicas)
+			case "SETNX":
+				return srv.setNXAndReplicate(w, cmd.Args, replicas)
+			case "CAS":
+				return srv.casAndReplicate(w, cmd.Args, replicas)
 			case "GET":
 				gk, r, gerr := parseGet(cmd.Args)
 				if gerr != nil {
@@ -348,6 +352,10 @@ func (srv *Server) dispatch(ctx context.Context, w *bufio.Writer, cmd *protocol.
 		return srv.handleDel(w, cmd.Args)
 	case "TTL":
 		return srv.handleTTL(w, cmd.Args)
+	case "SETNX":
+		return srv.handleSetNX(w, cmd.Args)
+	case "CAS":
+		return srv.handleCAS(w, cmd.Args)
 	case "STATS":
 		return srv.handleStats(w)
 	case "":
@@ -362,7 +370,7 @@ func (srv *Server) dispatch(ctx context.Context, w *bufio.Writer, cmd *protocol.
 // always the key for these four.
 func keyArg(name string, args [][]byte) (string, bool) {
 	switch name {
-	case "SET", "GET", "DEL", "TTL":
+	case "SET", "GET", "DEL", "TTL", "SETNX", "CAS":
 		if len(args) >= 2 {
 			return string(args[1]), true
 		}
@@ -787,6 +795,80 @@ func (srv *Server) delAndReplicate(w *bufio.Writer, args [][]byte, replicas []st
 	return protocol.WriteSimpleString(w, "OK")
 }
 
+// parseSetNX extracts (key, val, absolute expiry) from a SETNX command's
+// args — the same "EX seconds -> fixed instant" conversion parseSet does.
+func parseSetNX(args [][]byte) (key string, val []byte, expiryAt int64, err error) {
+	if len(args) < 3 {
+		return "", nil, 0, errors.New("SETNX requires key and value")
+	}
+	key, val = string(args[1]), args[2]
+	for i := 3; i < len(args); i++ {
+		if string(args[i]) == "EX" && i+1 < len(args) {
+			secs, convErr := strconv.Atoi(string(args[i+1]))
+			if convErr != nil {
+				return "", nil, 0, errors.New("invalid EX seconds")
+			}
+			expiryAt = time.Now().Add(time.Duration(secs) * time.Second).UnixNano()
+			i++
+		}
+	}
+	return key, val, expiryAt, nil
+}
+
+// parseCAS extracts (key, expected, new value, absolute expiry) from a
+// CAS command's args: CAS key expected new [EX seconds].
+func parseCAS(args [][]byte) (key string, expected, newVal []byte, expiryAt int64, err error) {
+	if len(args) < 4 {
+		return "", nil, nil, 0, errors.New("CAS requires key, expected value, and new value")
+	}
+	key, expected, newVal = string(args[1]), args[2], args[3]
+	for i := 4; i < len(args); i++ {
+		if string(args[i]) == "EX" && i+1 < len(args) {
+			secs, convErr := strconv.Atoi(string(args[i+1]))
+			if convErr != nil {
+				return "", nil, nil, 0, errors.New("invalid EX seconds")
+			}
+			expiryAt = time.Now().Add(time.Duration(secs) * time.Second).UnixNano()
+			i++
+		}
+	}
+	return key, expected, newVal, expiryAt, nil
+}
+
+// setNXAndReplicate applies a client SETNX locally (this node is the
+// key's primary) and, if it applied, fire-and-forget replicates the
+// resulting value to the remaining replicas exactly like a normal SET —
+// once SETNX succeeds, replicas just need the resulting value; they
+// don't need to know it arrived via the NX path.
+func (srv *Server) setNXAndReplicate(w *bufio.Writer, args [][]byte, replicas []string) error {
+	key, val, expiryAt, err := parseSetNX(args)
+	if err != nil {
+		return protocol.WriteError(w, err.Error())
+	}
+	applied, version := srv.store.SetNX(key, val, expiryAt)
+	if !applied {
+		return protocol.WriteInt(w, 0)
+	}
+	srv.replicateSet(key, val, expiryAt, version, replicas)
+	return protocol.WriteInt(w, 1)
+}
+
+// casAndReplicate is setNXAndReplicate's counterpart for CAS: applies
+// locally, and only replicates (and reports success) if the compare
+// actually matched.
+func (srv *Server) casAndReplicate(w *bufio.Writer, args [][]byte, replicas []string) error {
+	key, expected, newVal, expiryAt, err := parseCAS(args)
+	if err != nil {
+		return protocol.WriteError(w, err.Error())
+	}
+	applied, _, _, version := srv.store.CompareAndSwap(key, expected, newVal, expiryAt)
+	if !applied {
+		return protocol.WriteInt(w, 0)
+	}
+	srv.replicateSet(key, newVal, expiryAt, version, replicas)
+	return protocol.WriteInt(w, 1)
+}
+
 // replicateSet and replicateDel push a write to every OTHER node in
 // replicas (replicas[0] is this node itself, the primary, which already
 // applied the write locally), carrying the EXACT version the local
@@ -952,6 +1034,38 @@ func (srv *Server) handleDel(w *bufio.Writer, args [][]byte) error {
 	}
 	srv.store.Delete(string(args[1]))
 	return protocol.WriteSimpleString(w, "OK")
+}
+
+// handleSetNX implements: SETNX key val [EX seconds] -> :1 if set, :0 if
+// key already existed. Standalone-mode path (no ring) or no-replication
+// fallback; the coordinated/replicated path is setNXAndReplicate.
+func (srv *Server) handleSetNX(w *bufio.Writer, args [][]byte) error {
+	key, val, expiryAt, err := parseSetNX(args)
+	if err != nil {
+		return protocol.WriteError(w, err.Error())
+	}
+	applied, _ := srv.store.SetNX(key, val, expiryAt)
+	if applied {
+		return protocol.WriteInt(w, 1)
+	}
+	return protocol.WriteInt(w, 0)
+}
+
+// handleCAS implements: CAS key expected new [EX seconds] -> :1 if
+// swapped, :0 if the current value didn't match expected. This is the
+// primitive PLAN.md's rate-limiter demo needs: two requests reading the
+// same token-bucket value and racing to write back would silently lose
+// an update under plain GET-then-SET; a CAS retry loop can't.
+func (srv *Server) handleCAS(w *bufio.Writer, args [][]byte) error {
+	key, expected, newVal, expiryAt, err := parseCAS(args)
+	if err != nil {
+		return protocol.WriteError(w, err.Error())
+	}
+	applied, _, _, _ := srv.store.CompareAndSwap(key, expected, newVal, expiryAt)
+	if applied {
+		return protocol.WriteInt(w, 1)
+	}
+	return protocol.WriteInt(w, 0)
 }
 
 // handleTTL implements: TTL key (and ITTL key, symmetrically with GET/IGET)

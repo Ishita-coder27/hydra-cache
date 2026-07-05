@@ -2,21 +2,22 @@
 
 *A self-healing distributed cache, built from scratch in Go.*
 
-**Status: M6 — tunable quorum consistency, read repair, hinted handoff.**
-Default replication factor is now 3. Every write/tombstone carries a
-hybrid-logical-clock version, applied everywhere via one "apply if newer"
-rule — replication, rebalancing, and hint replay all reduce to it, which
-is what makes redelivering the same write twice always safe. `SET ... W n`
-waits for a real write quorum instead of firing-and-forgetting; `GET ... R n`
-queries R replicas, returns the highest-versioned answer, and repairs
-any replica that responded stale — proven with a scripted test showing a
-stale read is possible under R=1 but impossible under R=2. Deletes are
-versioned tombstones, not hard removes, so they can't be resurrected by
-a stale write or a rebalance push arriving late. Failed replica
-deliveries queue as hints and redeliver automatically once gossip
-reports the target alive again. See [`PLAN.md`](../HYDRACACHE_PLAN.md)
-for the full architecture, milestone schedule (M0–M8), and design-
-decision rationale.
+**Status: M7 — rate-limiter demo app + live dashboard.** Added `SETNX`/
+`CAS` to the cache API — real compare-and-swap, atomic on whichever node
+coordinates it — specifically to fix the lost-update race a naive
+GET-then-SET token bucket has under concurrent requests
+(`cmd/ratelimiter`, backed by `internal/ratelimiter`). Verified with 40
+truly concurrent real HTTP requests against a live server: exactly
+`capacity` succeeded, the rest got 429, zero races. A static dashboard
+(`web/dashboard`, plain HTML/JS, no build step) polls every node's new
+`/status` HTTP endpoint once a second and shows live ALIVE/DEAD badges
+and key-share bars — verified in a real browser against a live 5-node
+cluster, including watching a killed node flip to DEAD in the UI within
+seconds. On top of M6's tunable quorum consistency, read repair,
+tombstoned deletes, and hinted handoff, M5's rebalancing, and M4's
+gossip failure detection. See [`PLAN.md`](../HYDRACACHE_PLAN.md) for the
+full architecture, milestone schedule (M0–M8), and design-decision
+rationale.
 
 ## Pitch
 
@@ -54,9 +55,19 @@ internal/cluster/    SWIM-lite membership over UDP: pure precedence state
 internal/transport/  network abstraction — real TCP (real.go) and an
                      in-memory simulated transport (sim.go) used by every
                      test above, plus the future chaos harness
-pkg/client/          thin client library shared by tests, the future load
-                     generator, chaos harness, and rate-limiter demo
-deploy/              Dockerfile + 5-node docker-compose.yml
+internal/ratelimiter/ token-bucket rate limiter core logic, storage-
+                     backend-agnostic (Store interface) so the CAS retry
+                     loop is unit-testable against a fake without a
+                     running cache
+pkg/client/          thin client library (now incl. SetNX/CompareAndSwap)
+                     shared by tests, the ratelimiter app, and the future
+                     load generator/chaos harness
+cmd/ratelimiter/     HTTP demo app: token-bucket rate limiting per
+                     X-API-Key, state stored entirely in HydraCache
+web/dashboard/       static HTML/JS live cluster dashboard — polls every
+                     node's admin /status endpoint, no build step
+deploy/              Dockerfile(s) + 5-node docker-compose.yml (incl.
+                     ratelimiter + dashboard services)
 ```
 
 ## Running it
@@ -99,6 +110,19 @@ task test   # go test -race ./...
 task build  # -> bin/hydracache
 task run    # go run ./cmd/hydracache
 ```
+
+Rate limiter demo (point it at any node in a running cluster — it
+forwards to the right one):
+
+```sh
+go run ./cmd/ratelimiter -cache-addr=127.0.0.1:7001 -capacity=10 -refill-per-second=2
+curl -H "X-API-Key: alice" http://localhost:8090/api/hello   # 200, then 429 after 10 requests
+```
+
+Dashboard: start each node with `-admin-addr=127.0.0.1:808N`, then serve
+`web/dashboard/index.html` any static way (`python -m http.server 8000
+--directory web/dashboard`) and open it — the input box defaults to
+`localhost:8081..8085`, matching the Compose setup.
 
 ## Roadmap
 

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"sync"
 	"time"
 )
@@ -119,6 +120,18 @@ func (s *shard) applyIfNewer(key string, val []byte, expiryAt int64, v Version, 
 		if !old.version.Less(v) {
 			return false // incoming is stale (same-or-older version); ignore
 		}
+	}
+	s.putLocked(key, val, expiryAt, v, tombstone)
+	return true
+}
+
+// putLocked writes key unconditionally (update-in-place or insert),
+// updating LRU position and triggering eviction. Caller must hold the
+// write lock and has already decided the write should happen —
+// applyIfNewer's version check and cas's compare both do that decision
+// before calling this.
+func (s *shard) putLocked(key string, val []byte, expiryAt int64, v Version, tombstone bool) {
+	if old, ok := s.items[key]; ok {
 		s.bytes -= old.size()
 		old.val = val
 		old.version = v
@@ -127,7 +140,7 @@ func (s *shard) applyIfNewer(key string, val []byte, expiryAt int64, v Version, 
 		s.bytes += old.size()
 		s.touch(old)
 		s.evictLocked()
-		return true
+		return
 	}
 
 	e := &entry{key: key, val: val, version: v, expiryAt: expiryAt, tombstone: tombstone}
@@ -135,7 +148,50 @@ func (s *shard) applyIfNewer(key string, val []byte, expiryAt int64, v Version, 
 	s.bytes += e.size()
 	s.pushFront(e)
 	s.evictLocked()
-	return true
+}
+
+// cas atomically compares this shard's current value for key against
+// expected (nil expected + expectedExists=false means "key must not
+// currently exist — a live, non-tombstoned entry") and, if it matches,
+// replaces it with newVal. It's a purely LOCAL compare-and-swap: safe
+// against concurrent client requests hitting THIS node (the actual race
+// the rate limiter demo needs fixed — two requests reading the same
+// token-bucket value and both computing a "still have tokens" decision
+// before either writes back), but not a substitute for real distributed
+// consensus across replicas. That's a deliberate, documented scope
+// limit — see PLAN.md §4.10/§11 Q13 ("which taught me why Redis has Lua
+// scripting").
+//
+// Returns whether the swap applied, plus the actual current value/
+// existence so a caller whose CAS failed can immediately see what it
+// should retry against instead of issuing a separate GET.
+func (s *shard) cas(key string, expected []byte, expectedExists bool, newVal []byte, expiryAt int64, v Version) (applied bool, actualVal []byte, actualExists bool) {
+	now := time.Now().UnixNano()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	old, exists := s.items[key]
+	curExists := exists && !old.tombstone && !old.expired(now)
+	var curVal []byte
+	if curExists {
+		curVal = old.val
+	}
+
+	match := false
+	switch {
+	case !expectedExists && !curExists:
+		match = true
+	case expectedExists && curExists:
+		match = bytes.Equal(curVal, expected)
+	}
+
+	if !match {
+		return false, curVal, curExists
+	}
+
+	s.putLocked(key, newVal, expiryAt, v, false)
+	return true, newVal, true
 }
 
 func (s *shard) get(key string) ([]byte, bool) {

@@ -113,6 +113,34 @@ func (s *Store) SetAt(key string, val []byte, expiryAt int64) Version {
 	return v
 }
 
+// SetNX sets val under key (with an already-computed absolute expiry,
+// 0 = none — see SetAt's doc comment for why absolute rather than
+// relative) only if key does not currently exist (a live, non-
+// tombstoned, non-expired entry). Returns whether it applied — the
+// building block for one-time initialization, like a rate limiter
+// creating a token bucket the first time it sees a given API key.
+func (s *Store) SetNX(key string, val []byte, expiryAt int64) (applied bool, version Version) {
+	version = s.clock.Now()
+	applied, _, _ = s.shardFor(key).cas(key, nil, false, val, expiryAt, version)
+	return applied, version
+}
+
+// CompareAndSwap atomically replaces key's value with newVal (at an
+// already-computed absolute expiry) only if its CURRENT value equals
+// expected exactly, reporting the actual value/existence either way so a
+// failed caller can retry against up-to-date state without a separate
+// round-trip. This is LOCAL compare-and-swap — atomic against concurrent
+// requests on this one node, not a distributed-consensus primitive
+// across replicas (PLAN.md §4.10/§11 Q13: this scope limit is
+// deliberate, and is exactly what motivates hinted handoff and quorum
+// writes existing as SEPARATE mechanisms rather than trying to fold
+// cross-replica atomicity into CAS itself).
+func (s *Store) CompareAndSwap(key string, expected, newVal []byte, expiryAt int64) (applied bool, actualVal []byte, actualExists bool, version Version) {
+	version = s.clock.Now()
+	applied, actualVal, actualExists = s.shardFor(key).cas(key, expected, true, newVal, expiryAt, version)
+	return applied, actualVal, actualExists, version
+}
+
 // Get returns the value stored under key and whether it was found (and not
 // expired).
 func (s *Store) Get(key string) ([]byte, bool) {

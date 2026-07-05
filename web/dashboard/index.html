@@ -1,0 +1,203 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>HydraCache — cluster status</title>
+<style>
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    background: #0d1117;
+    color: #c9d1d9;
+    margin: 0;
+    padding: 24px;
+  }
+  h1 { font-size: 18px; font-weight: 600; margin: 0 0 4px 0; }
+  .subtitle { color: #8b949e; font-size: 13px; margin-bottom: 20px; }
+  .config {
+    display: flex;
+    gap: 8px;
+    margin-bottom: 20px;
+  }
+  .config input {
+    flex: 1;
+    background: #161b22;
+    border: 1px solid #30363d;
+    color: #c9d1d9;
+    padding: 8px 10px;
+    border-radius: 6px;
+    font-family: monospace;
+    font-size: 13px;
+  }
+  .config button {
+    background: #238636;
+    border: none;
+    color: white;
+    padding: 8px 16px;
+    border-radius: 6px;
+    cursor: pointer;
+    font-size: 13px;
+  }
+  .config button:hover { background: #2ea043; }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    background: #161b22;
+    border-radius: 8px;
+    overflow: hidden;
+    margin-bottom: 20px;
+  }
+  th, td {
+    text-align: left;
+    padding: 10px 14px;
+    border-bottom: 1px solid #21262d;
+    font-size: 13px;
+  }
+  th { color: #8b949e; font-weight: 500; text-transform: uppercase; font-size: 11px; }
+  tr:last-child td { border-bottom: none; }
+  .badge {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 10px;
+    font-size: 11px;
+    font-weight: 600;
+  }
+  .badge.alive { background: #238636; color: white; }
+  .badge.dead { background: #da3633; color: white; }
+  .mono { font-family: monospace; }
+  .bar-cell { width: 160px; }
+  .bar-track {
+    background: #21262d;
+    border-radius: 4px;
+    height: 8px;
+    overflow: hidden;
+  }
+  .bar-fill { background: #58a6ff; height: 100%; transition: width 0.3s; }
+  #log {
+    background: #010409;
+    border: 1px solid #21262d;
+    border-radius: 8px;
+    padding: 12px 14px;
+    font-family: monospace;
+    font-size: 12px;
+    height: 180px;
+    overflow-y: auto;
+    color: #8b949e;
+  }
+  #log .entry { margin-bottom: 3px; }
+  #log .up { color: #3fb950; }
+  #log .down { color: #f85149; }
+</style>
+</head>
+<body>
+
+<h1>HydraCache — cluster status</h1>
+<div class="subtitle">Polls each node's /status endpoint every second. No server-side aggregation — this page IS the aggregation.</div>
+
+<div class="config">
+  <input id="nodes" type="text" placeholder="comma-separated admin URLs, e.g. http://localhost:8081,http://localhost:8082,http://localhost:8083"
+         value="http://localhost:8081,http://localhost:8082,http://localhost:8083,http://localhost:8084,http://localhost:8085">
+  <button onclick="start()">Connect</button>
+</div>
+
+<table>
+  <thead>
+    <tr>
+      <th>Node</th>
+      <th>Status</th>
+      <th>Keys</th>
+      <th class="bar-cell">Key share</th>
+      <th>Hits</th>
+      <th>Misses</th>
+      <th>Evictions</th>
+      <th>Hints queued</th>
+    </tr>
+  </thead>
+  <tbody id="rows"></tbody>
+</table>
+
+<div id="log"></div>
+
+<script>
+let nodeAddrs = [];
+let lastAlive = {};
+let pollTimer = null;
+
+function log(msg, cls) {
+  const el = document.getElementById('log');
+  const entry = document.createElement('div');
+  entry.className = 'entry' + (cls ? ' ' + cls : '');
+  const ts = new Date().toLocaleTimeString();
+  entry.textContent = `[${ts}] ${msg}`;
+  el.appendChild(entry);
+  el.scrollTop = el.scrollHeight;
+}
+
+function start() {
+  nodeAddrs = document.getElementById('nodes').value.split(',').map(s => s.trim()).filter(Boolean);
+  lastAlive = {};
+  document.getElementById('log').innerHTML = '';
+  log(`connecting to ${nodeAddrs.length} node(s)...`);
+  if (pollTimer) clearInterval(pollTimer);
+  poll();
+  pollTimer = setInterval(poll, 1000);
+}
+
+async function poll() {
+  const results = await Promise.all(nodeAddrs.map(fetchStatus));
+  render(results);
+}
+
+async function fetchStatus(addr) {
+  try {
+    const resp = await fetch(addr + '/status', { cache: 'no-store' });
+    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+    const data = await resp.json();
+    noteTransition(addr, true);
+    return { addr, alive: true, ...data };
+  } catch (e) {
+    noteTransition(addr, false);
+    return { addr, alive: false };
+  }
+}
+
+function noteTransition(addr, alive) {
+  if (lastAlive[addr] === undefined) {
+    lastAlive[addr] = alive;
+    return;
+  }
+  if (lastAlive[addr] !== alive) {
+    log(`${addr} -> ${alive ? 'ALIVE' : 'DEAD'}`, alive ? 'up' : 'down');
+    lastAlive[addr] = alive;
+  }
+}
+
+function render(results) {
+  const maxKeys = Math.max(1, ...results.map(r => r.keys || 0));
+  const rows = results.map(r => {
+    if (!r.alive) {
+      return `<tr>
+        <td class="mono">${r.addr}</td>
+        <td><span class="badge dead">DEAD</span></td>
+        <td colspan="6" style="color:#6e7681">unreachable</td>
+      </tr>`;
+    }
+    const pct = Math.round(100 * (r.keys || 0) / maxKeys);
+    return `<tr>
+      <td class="mono">${r.addr}</td>
+      <td><span class="badge alive">ALIVE</span></td>
+      <td>${r.keys}</td>
+      <td class="bar-cell"><div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div></td>
+      <td>${r.hits}</td>
+      <td>${r.misses}</td>
+      <td>${r.evictions}</td>
+      <td>${r.hints_queued}</td>
+    </tr>`;
+  });
+  document.getElementById('rows').innerHTML = rows.join('');
+}
+
+start();
+</script>
+
+</body>
+</html>
