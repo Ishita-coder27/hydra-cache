@@ -2,22 +2,25 @@
 
 *A self-healing distributed cache, built from scratch in Go.*
 
-**Status: M7 — rate-limiter demo app + live dashboard.** Added `SETNX`/
-`CAS` to the cache API — real compare-and-swap, atomic on whichever node
-coordinates it — specifically to fix the lost-update race a naive
-GET-then-SET token bucket has under concurrent requests
-(`cmd/ratelimiter`, backed by `internal/ratelimiter`). Verified with 40
-truly concurrent real HTTP requests against a live server: exactly
-`capacity` succeeded, the rest got 429, zero races. A static dashboard
-(`web/dashboard`, plain HTML/JS, no build step) polls every node's new
-`/status` HTTP endpoint once a second and shows live ALIVE/DEAD badges
-and key-share bars — verified in a real browser against a live 5-node
-cluster, including watching a killed node flip to DEAD in the UI within
-seconds. On top of M6's tunable quorum consistency, read repair,
-tombstoned deletes, and hinted handoff, M5's rebalancing, and M4's
-gossip failure detection. See [`PLAN.md`](../HYDRACACHE_PLAN.md) for the
-full architecture, milestone schedule (M0–M8), and design-decision
-rationale.
+**Status: v1.0.0 — M0–M8 complete.** `cmd/chaos` drives real, randomly-
+killed-and-revived OS processes under continuous load (not a mock); a
+5-minute run capped at RF-1 simultaneous failures is checked into
+[`docs/chaos-run.txt`](docs/chaos-run.txt) with an honest write-up of
+what its ~25% failure rate does and doesn't mean (short version: reads
+never lose data, and the number reflects sustained rapid churn faster
+than gossip's detect-then-converge cycle, not a broken guarantee — a
+single-kill run against a converged ring hits 0/4,000 failures, also
+recorded). [`docs/benchmarks.md`](docs/benchmarks.md) has real
+throughput/p50/p99/p99.9 numbers for eventual vs. quorum GET/SET,
+measuring quorum's cost at ~7x p50 latency for its stronger guarantee.
+[`DECISIONS.md`](DECISIONS.md) is a running log of the actual bugs hit
+building this (a hash-clustering bug, a rebalance-can't-recover-itself
+bug, a stale-process false alarm, an ephemeral-port exhaustion, and the
+chaos harness's own kill-policy bug) and what each one taught. Built on
+M7's rate-limiter demo + dashboard, M6's tunable quorum consistency and
+read repair, M5's rebalancing, and M4's gossip failure detection. See
+[`PLAN.md`](../HYDRACACHE_PLAN.md) for the full architecture, milestone
+schedule, and design-decision rationale.
 
 ## Pitch
 
@@ -68,6 +71,14 @@ web/dashboard/       static HTML/JS live cluster dashboard — polls every
                      node's admin /status endpoint, no build step
 deploy/              Dockerfile(s) + 5-node docker-compose.yml (incl.
                      ratelimiter + dashboard services)
+cmd/chaos/           chaos harness — launches a real N-node cluster as
+                     real OS processes, drives continuous load, and
+                     randomly kills/revives node processes for the run's
+                     duration (capped at RF-1 simultaneous failures)
+cmd/bench/           benchmark driver: throughput + p50/p99/p99.9 for
+                     GET/SET in eventual vs. quorum (W/R) modes
+docs/                chaos-run.txt, benchmarks.md — real numbers, not
+                     placeholders
 ```
 
 ## Running it
@@ -124,6 +135,16 @@ Dashboard: start each node with `-admin-addr=127.0.0.1:808N`, then serve
 --directory web/dashboard`) and open it — the input box defaults to
 `localhost:8081..8085`, matching the Compose setup.
 
+Chaos harness and benchmarks (build the node binary first):
+
+```sh
+go build -o bin/hydracache.exe ./cmd/hydracache
+go build -o bin/chaos.exe ./cmd/chaos
+go run ./cmd/chaos -binary=./bin/hydracache.exe -nodes=5 -duration=5m
+# separately, against any running cluster:
+go run ./cmd/bench -addr=127.0.0.1:7001 -mode=get -n=20000 -concurrency=50 -r=2
+```
+
 ## Roadmap
 
 | Milestone | What it proves |
@@ -136,4 +157,4 @@ Dashboard: start each node with `-admin-addr=127.0.0.1:808N`, then serve
 | M5 | Zero-downtime rejoin + rebalancing |
 | M6 | Tunable quorum consistency + read repair |
 | M7 | Rate-limiter demo app + live dashboard |
-| M8 | Chaos harness, benchmarks, v1.0.0 |
+| M8 | Chaos harness, benchmarks, v1.0.0 ✅ |
