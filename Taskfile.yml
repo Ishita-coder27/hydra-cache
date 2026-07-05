@@ -1,0 +1,44 @@
+version: "3"
+
+tasks:
+  build:
+    desc: Build the hydracache binary
+    cmds:
+      - go build -o bin/hydracache ./cmd/hydracache
+
+  test:
+    desc: Run all tests with the race detector
+    cmds:
+      - go test -race ./...
+
+  test:verbose:
+    desc: Run all tests with -race and -v
+    cmds:
+      - go test -race -v ./...
+
+  vet:
+    desc: Run go vet
+    cmds:
+      - go vet ./...
+
+  lint:
+    desc: Run golangci-lint (install separately: https://golangci-lint.run/usage/install/)
+    cmds:
+      - golangci-lint run ./...
+
+  fmt:
+    desc: Format all Go source
+    cmds:
+      - gofmt -l -w .
+
+  ci:
+    desc: Everything CI runs, locally
+    cmds:
+      - task: fmt
+      - task: vet
+      - task: test
+
+  run:
+    desc: Run a single node locally
+    cmds:
+      - go run ./cmd/hydracache
