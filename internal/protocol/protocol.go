@@ -154,6 +154,15 @@ func WriteError(w *bufio.Writer, msg string) error {
 	return err
 }
 
+// WriteRawError writes msg verbatim as an error reply, without the "ERR "
+// prefix WriteError adds. Used when relaying an already-encoded Reply.Str
+// received from another node (server.forward) — re-wrapping it in
+// WriteError would double the prefix.
+func WriteRawError(w *bufio.Writer, msg string) error {
+	_, err := fmt.Fprintf(w, "-%s\r\n", msg)
+	return err
+}
+
 func WriteInt(w *bufio.Writer, n int64) error {
 	_, err := fmt.Fprintf(w, ":%d\r\n", n)
 	return err

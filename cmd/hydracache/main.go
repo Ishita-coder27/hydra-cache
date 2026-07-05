@@ -1,8 +1,9 @@
 // Command hydracache runs a single HydraCache cluster node.
 //
-// M1 status: single-node TCP cache server with TTL + LRU. Clustering
-// (consistent hash ring, gossip membership, replication) lands in M2+ —
-// see PLAN.md for the full milestone schedule.
+// M2 status: single-node cache server (M1) plus static-membership
+// consistent hashing and any-node forwarding across a fixed set of peers.
+// Dynamic membership via gossip (join/leave/failure detection) lands in
+// M4+ — see PLAN.md for the full milestone schedule.
 package main
 
 import (
@@ -12,17 +13,22 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
+	"github.com/Ishita-coder27/hydracache/internal/ring"
 	"github.com/Ishita-coder27/hydracache/internal/server"
 	"github.com/Ishita-coder27/hydracache/internal/store"
 	"github.com/Ishita-coder27/hydracache/internal/transport"
 )
 
-var version = "0.1.0-dev"
+var version = "0.2.0-dev"
 
 func main() {
-	addr := flag.String("addr", ":7000", "TCP address to listen on")
+	addr := flag.String("addr", ":7000", "TCP address to bind and listen on")
+	advertiseAddr := flag.String("advertise-addr", "", "address other nodes use to reach this one (defaults to -addr)")
+	peers := flag.String("peers", "", "comma-separated advertise addresses of all cluster nodes, including this one (empty = standalone, no ring)")
+	vnodes := flag.Int("vnodes", ring.DefaultVirtualNodes, "virtual nodes per physical node on the hash ring")
 	maxBytes := flag.Int64("max-bytes", 64<<20, "approximate total cache capacity in bytes")
 	nodeID := flag.Uint("node-id", 0, "this node's id, used to stamp write versions")
 	showVersion := flag.Bool("version", false, "print version and exit")
@@ -33,6 +39,11 @@ func main() {
 		os.Exit(0)
 	}
 
+	self := *advertiseAddr
+	if self == "" {
+		self = *addr
+	}
+
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
@@ -41,9 +52,30 @@ func main() {
 
 	srv := server.New(transport.NewTCP(), *addr, s)
 
-	log.Printf("hydracache %s listening on %s (capacity=%d bytes, node-id=%d)", version, *addr, *maxBytes, *nodeID)
+	if *peers != "" {
+		peerList := splitAndTrim(*peers)
+		r := ring.Build(peerList, *vnodes)
+		srv.SetRing(r, self)
+		log.Printf("hydracache %s listening on %s (advertise=%s, cluster of %d nodes, %d vnodes/node, capacity=%d bytes)",
+			version, *addr, self, len(r.Nodes()), *vnodes, *maxBytes)
+	} else {
+		log.Printf("hydracache %s listening on %s (standalone, no ring, capacity=%d bytes)", version, *addr, *maxBytes)
+	}
+
 	if err := srv.Serve(ctx); err != nil {
 		log.Fatalf("server exited with error: %v", err)
 	}
 	log.Println("hydracache shut down cleanly")
+}
+
+func splitAndTrim(csv string) []string {
+	parts := strings.Split(csv, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
 }

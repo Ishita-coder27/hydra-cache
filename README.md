@@ -2,9 +2,10 @@
 
 *A self-healing distributed cache, built from scratch in Go.*
 
-**Status: M0 — repo skeleton + Go concurrency warm-up.** Not yet a cluster.
-See [`PLAN.md`](../HYDRACACHE_PLAN.md) for the full architecture, milestone
-schedule (M0–M8), and design-decision rationale.
+**Status: M2 — consistent hash ring + multi-node cluster with any-node
+forwarding.** Replication (a key still has exactly one owner, no failover
+yet) lands in M3. See [`PLAN.md`](../HYDRACACHE_PLAN.md) for the full
+architecture, milestone schedule (M0–M8), and design-decision rationale.
 
 ## Pitch
 
@@ -19,23 +20,48 @@ you need it, eventual when you need speed.
 ## Current layout
 
 ```
-cmd/hydracache/     node binary (skeleton — M1 adds the TCP server)
-internal/store/     concurrent-safe key-value store (M0 warm-up;
-                    sharding/TTL/LRU land in M1)
-internal/transport/ network abstraction — real TCP (real.go) and an
-                    in-memory simulated transport (sim.go) used by
-                    deterministic tests and the future chaos harness
+cmd/hydracache/      node binary: flags for standalone or clustered mode
+internal/store/      sharded (256-way), TTL-aware, LRU-evicting KV store
+internal/protocol/   hand-rolled RESP-like wire codec (SET/GET/DEL/TTL/STATS)
+internal/server/     goroutine-per-connection TCP server; any-node
+                     forwarding to the ring's owner when SetRing is used
+internal/ring/       consistent hashing with ~150 virtual nodes/physical
+                     node; immutable snapshots swapped via atomic.Pointer
+internal/transport/  network abstraction — real TCP (real.go) and an
+                     in-memory simulated transport (sim.go) used by every
+                     test above, plus the future chaos harness
+pkg/client/          thin client library shared by tests, the future load
+                     generator, chaos harness, and rate-limiter demo
+deploy/              Dockerfile + 5-node docker-compose.yml
 ```
 
 ## Running it
 
+Standalone (single node, no ring):
+
 ```sh
 go build ./...
-go test -race ./...
+go test ./...
 go run ./cmd/hydracache
 ```
 
-Or via [Task](https://taskfile.dev/):
+As a 5-node cluster with Docker Compose:
+
+```sh
+docker compose -f deploy/docker-compose.yml up --build
+# from another shell — write via node 1, read via a different node:
+printf '*3\r\n$3\r\nSET\r\n$3\r\nfoo\r\n$3\r\nbar\r\n' | nc localhost 7001
+printf '*2\r\n$3\r\nGET\r\n$3\r\nfoo\r\n'             | nc localhost 7003
+```
+
+Or run several nodes locally without Docker:
+
+```sh
+go run ./cmd/hydracache -addr=:7001 -advertise-addr=127.0.0.1:7001 -peers=127.0.0.1:7001,127.0.0.1:7002 -node-id=1
+go run ./cmd/hydracache -addr=:7002 -advertise-addr=127.0.0.1:7002 -peers=127.0.0.1:7001,127.0.0.1:7002 -node-id=2
+```
+
+Via [Task](https://taskfile.dev/):
 
 ```sh
 task test   # go test -race ./...

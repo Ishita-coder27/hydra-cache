@@ -1,0 +1,79 @@
+version: "3.9"
+
+# 5-node HydraCache cluster with static membership (M2). Every node is
+# built from the same image and given the full peer list via -peers, so
+# each one builds an identical consistent-hash ring and can forward
+# requests to whichever peer actually owns a given key.
+#
+# Usage:
+#   docker compose -f deploy/docker-compose.yml up --build
+#   docker compose -f deploy/docker-compose.yml down
+#
+# Try it from the host once it's up:
+#   printf '*3\r\n$3\r\nSET\r\n$3\r\nfoo\r\n$3\r\nbar\r\n' | nc localhost 7001
+#   printf '*2\r\n$3\r\nGET\r\n$3\r\nfoo\r\n'             | nc localhost 7003   # different node, same answer
+
+x-node: &node
+  build:
+    context: ..
+    dockerfile: Dockerfile
+  command:
+    - "-addr=0.0.0.0:7000"
+    - "-peers=node-1:7000,node-2:7000,node-3:7000,node-4:7000,node-5:7000"
+    - "-max-bytes=67108864"
+
+services:
+  node-1:
+    <<: *node
+    hostname: node-1
+    command:
+      - "-addr=0.0.0.0:7000"
+      - "-advertise-addr=node-1:7000"
+      - "-peers=node-1:7000,node-2:7000,node-3:7000,node-4:7000,node-5:7000"
+      - "-node-id=1"
+    ports:
+      - "7001:7000"
+
+  node-2:
+    <<: *node
+    hostname: node-2
+    command:
+      - "-addr=0.0.0.0:7000"
+      - "-advertise-addr=node-2:7000"
+      - "-peers=node-1:7000,node-2:7000,node-3:7000,node-4:7000,node-5:7000"
+      - "-node-id=2"
+    ports:
+      - "7002:7000"
+
+  node-3:
+    <<: *node
+    hostname: node-3
+    command:
+      - "-addr=0.0.0.0:7000"
+      - "-advertise-addr=node-3:7000"
+      - "-peers=node-1:7000,node-2:7000,node-3:7000,node-4:7000,node-5:7000"
+      - "-node-id=3"
+    ports:
+      - "7003:7000"
+
+  node-4:
+    <<: *node
+    hostname: node-4
+    command:
+      - "-addr=0.0.0.0:7000"
+      - "-advertise-addr=node-4:7000"
+      - "-peers=node-1:7000,node-2:7000,node-3:7000,node-4:7000,node-5:7000"
+      - "-node-id=4"
+    ports:
+      - "7004:7000"
+
+  node-5:
+    <<: *node
+    hostname: node-5
+    command:
+      - "-addr=0.0.0.0:7000"
+      - "-advertise-addr=node-5:7000"
+      - "-peers=node-1:7000,node-2:7000,node-3:7000,node-4:7000,node-5:7000"
+      - "-node-id=5"
+    ports:
+      - "7005:7000"
