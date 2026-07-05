@@ -71,7 +71,26 @@ func (s *Store) shardFor(key string) *shard {
 
 // Set stores val under key. ttl <= 0 means the key never expires.
 func (s *Store) Set(key string, val []byte, ttl time.Duration) {
-	s.shardFor(key).set(key, val, ttl, s.clock.Now())
+	var expiryAt int64
+	if ttl > 0 {
+		expiryAt = time.Now().Add(ttl).UnixNano()
+	}
+	s.SetAt(key, val, expiryAt)
+}
+
+// SetAt stores val under key with an already-computed absolute expiry
+// instant (0 = no expiry), rather than a relative TTL.
+//
+// This is the entry point replication (M3+) uses: a write's coordinator
+// calls Set (or computes expiryAt itself) exactly once, then propagates
+// that SAME expiryAt to every replica via SetAt. If replicas instead each
+// independently turned a relative "expires in 60s" into an absolute time
+// when THEY received it, network delay would give every replica a
+// slightly different expiry instant — a small but real correctness bug.
+// Fixing the instant at the coordinator confines clock skew to a one-time
+// offset instead of compounding it.
+func (s *Store) SetAt(key string, val []byte, expiryAt int64) {
+	s.shardFor(key).set(key, val, expiryAt, s.clock.Now())
 }
 
 // Get returns the value stored under key and whether it was found (and not

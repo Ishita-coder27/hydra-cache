@@ -97,14 +97,14 @@ func (s *shard) evictLocked() {
 	}
 }
 
-func (s *shard) set(key string, val []byte, ttl time.Duration, v Version) {
+// set stores val under key with an already-computed absolute expiry
+// (0 = no expiry). Taking an absolute instant rather than a relative TTL
+// means the caller (Store.Set) fixes the expiry ONCE regardless of which
+// shard or replica later applies it — see Store.SetAt's doc comment for
+// why that matters once replication is in play.
+func (s *shard) set(key string, val []byte, expiryAt int64, v Version) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	var expiryAt int64
-	if ttl > 0 {
-		expiryAt = time.Now().Add(ttl).UnixNano()
-	}
 
 	if old, ok := s.items[key]; ok {
 		s.bytes -= old.size()

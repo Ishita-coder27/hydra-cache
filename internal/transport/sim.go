@@ -66,6 +66,7 @@ func (t *Sim) Listen(addr string) (Listener, error) {
 
 	ln := &simListener{
 		addr:    simAddr(addr),
+		network: t.network,
 		pending: make(chan net.Conn),
 		closed:  make(chan struct{}),
 	}
@@ -75,6 +76,7 @@ func (t *Sim) Listen(addr string) (Listener, error) {
 
 type simListener struct {
 	addr    simAddr
+	network *Network
 	pending chan net.Conn
 	closed  chan struct{}
 	once    sync.Once
@@ -89,8 +91,19 @@ func (l *simListener) Accept() (Conn, error) {
 	}
 }
 
+// Close stops accepting and frees this address so a later Listen call —
+// e.g. a killed node restarting in a chaos test (M5+) — can bind it
+// again. Without removing the map entry, a "revived" node could never
+// re-Listen at its own advertise address.
 func (l *simListener) Close() error {
-	l.once.Do(func() { close(l.closed) })
+	l.once.Do(func() {
+		close(l.closed)
+		l.network.mu.Lock()
+		if l.network.listeners[string(l.addr)] == l {
+			delete(l.network.listeners, string(l.addr))
+		}
+		l.network.mu.Unlock()
+	})
 	return nil
 }
 

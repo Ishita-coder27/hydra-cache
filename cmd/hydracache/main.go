@@ -1,9 +1,10 @@
 // Command hydracache runs a single HydraCache cluster node.
 //
-// M2 status: single-node cache server (M1) plus static-membership
-// consistent hashing and any-node forwarding across a fixed set of peers.
-// Dynamic membership via gossip (join/leave/failure detection) lands in
-// M4+ — see PLAN.md for the full milestone schedule.
+// M3 status: static-membership consistent hashing (M2) plus replication —
+// each key lives on -replication-factor distinct nodes, writes propagate
+// asynchronously, and reads fall back to a secondary if the primary is
+// unreachable. Dynamic membership via gossip (join/leave/failure
+// detection) lands in M4+ — see PLAN.md for the full milestone schedule.
 package main
 
 import (
@@ -29,6 +30,7 @@ func main() {
 	advertiseAddr := flag.String("advertise-addr", "", "address other nodes use to reach this one (defaults to -addr)")
 	peers := flag.String("peers", "", "comma-separated advertise addresses of all cluster nodes, including this one (empty = standalone, no ring)")
 	vnodes := flag.Int("vnodes", ring.DefaultVirtualNodes, "virtual nodes per physical node on the hash ring")
+	replicationFactor := flag.Int("replication-factor", 2, "number of distinct nodes each key is stored on (1 = no replication)")
 	maxBytes := flag.Int64("max-bytes", 64<<20, "approximate total cache capacity in bytes")
 	nodeID := flag.Uint("node-id", 0, "this node's id, used to stamp write versions")
 	showVersion := flag.Bool("version", false, "print version and exit")
@@ -56,8 +58,9 @@ func main() {
 		peerList := splitAndTrim(*peers)
 		r := ring.Build(peerList, *vnodes)
 		srv.SetRing(r, self)
-		log.Printf("hydracache %s listening on %s (advertise=%s, cluster of %d nodes, %d vnodes/node, capacity=%d bytes)",
-			version, *addr, self, len(r.Nodes()), *vnodes, *maxBytes)
+		srv.SetReplicationFactor(*replicationFactor)
+		log.Printf("hydracache %s listening on %s (advertise=%s, cluster of %d nodes, %d vnodes/node, RF=%d, capacity=%d bytes)",
+			version, *addr, self, len(r.Nodes()), *vnodes, *replicationFactor, *maxBytes)
 	} else {
 		log.Printf("hydracache %s listening on %s (standalone, no ring, capacity=%d bytes)", version, *addr, *maxBytes)
 	}

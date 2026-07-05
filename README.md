@@ -2,9 +2,12 @@
 
 *A self-healing distributed cache, built from scratch in Go.*
 
-**Status: M2 — consistent hash ring + multi-node cluster with any-node
-forwarding.** Replication (a key still has exactly one owner, no failover
-yet) lands in M3. See [`PLAN.md`](../HYDRACACHE_PLAN.md) for the full
+**Status: M3 — replication.** Each key lives on `-replication-factor`
+(default 2) distinct nodes; writes propagate asynchronously to secondaries,
+and reads fall back to a secondary if the primary is unreachable. Killing
+any single node still loses zero reads. Automatic failure *detection* and
+write rerouting (no more manual `-replication-factor`/dead-primary-fails-
+writes) land in M4-M5. See [`PLAN.md`](../HYDRACACHE_PLAN.md) for the full
 architecture, milestone schedule (M0–M8), and design-decision rationale.
 
 ## Pitch
@@ -24,7 +27,10 @@ cmd/hydracache/      node binary: flags for standalone or clustered mode
 internal/store/      sharded (256-way), TTL-aware, LRU-evicting KV store
 internal/protocol/   hand-rolled RESP-like wire codec (SET/GET/DEL/TTL/STATS)
 internal/server/     goroutine-per-connection TCP server; any-node
-                     forwarding to the ring's owner when SetRing is used
+                     forwarding to a key's replica set (SetRing +
+                     SetReplicationFactor); primary coordinates writes
+                     and async-replicates to secondaries; reads fall
+                     back to a secondary if the primary is unreachable
 internal/ring/       consistent hashing with ~150 virtual nodes/physical
                      node; immutable snapshots swapped via atomic.Pointer
 internal/transport/  network abstraction — real TCP (real.go) and an
