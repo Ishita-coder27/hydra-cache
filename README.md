@@ -32,6 +32,8 @@ HydraCache uses consistent hashing with virtual nodes to bound that to
 replicas automatically. Consistency is tunable per request: quorum when
 you need it, eventual when you need speed.
 
+![HydraCache architecture: a client hits any node, which forwards to a key's primary via the consistent-hash ring; the primary replicates to two secondaries over TCP while all five nodes gossip membership over UDP in a full mesh.](docs/architecture.svg)
+
 ## Current layout
 
 ```
@@ -134,6 +136,10 @@ Dashboard: start each node with `-admin-addr=127.0.0.1:808N`, then serve
 `web/dashboard/index.html` any static way (`python -m http.server 8000
 --directory web/dashboard`) and open it — the input box defaults to
 `localhost:8081..8085`, matching the Compose setup.
+
+Want to record the kill-a-node demo yourself? [`docs/demo-script.md`](docs/demo-script.md)
+has copy-paste commands and narration beats for exactly that, based on
+the real sessions behind this README's numbers.
 
 Chaos harness and benchmarks (build the node binary first):
 

@@ -1,0 +1,95 @@
+<svg viewBox="0 0 900 640" xmlns="http://www.w3.org/2000/svg" role="img" font-family="var(--font-sans, sans-serif)">
+  <title>HydraCache cluster architecture</title>
+  <desc>A client sends a request to any node. That node forwards to the key's primary via the consistent-hash ring if needed. The primary applies the write and replicates to two secondaries. All five nodes gossip membership over UDP in a full mesh.</desc>
+
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="var(--text-secondary, #666)"></path>
+    </marker>
+    <marker id="arrow-accent" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="var(--text-accent, #2563eb)"></path>
+    </marker>
+  </defs>
+
+  <!-- Client -->
+  <rect x="380" y="20" width="140" height="52" rx="10" fill="var(--surface-1, #f5f5f5)" stroke="var(--border, #ccc)"></rect>
+  <text x="450" y="42" text-anchor="middle" font-size="14" font-weight="600" fill="var(--text-primary, #111)">Client</text>
+  <text x="450" y="60" text-anchor="middle" font-size="11" fill="var(--text-muted, #888)">pkg/client</text>
+
+  <!-- Client -> node-1 (any node accepts) -->
+  <line x1="420" y1="72" x2="230" y2="150" stroke="var(--text-secondary, #666)" stroke-width="1.5" marker-end="url(#arrow)"></line>
+  <text x="270" y="105" font-size="11" fill="var(--text-secondary, #666)">any node</text>
+  <text x="270" y="119" font-size="11" fill="var(--text-secondary, #666)">accepts (TCP)</text>
+
+  <!-- Ring of 5 nodes -->
+  <!-- node-1 top-left (coordinator for this example) -->
+  <g>
+    <rect x="150" y="150" width="150" height="64" rx="10" fill="var(--surface-2, #eef2ff)" stroke="var(--text-accent, #2563eb)" stroke-width="2"></rect>
+    <text x="225" y="176" text-anchor="middle" font-size="13" font-weight="700" fill="var(--text-primary, #111)">node-1</text>
+    <text x="225" y="193" text-anchor="middle" font-size="10" fill="var(--text-muted, #888)">primary for key K</text>
+    <text x="225" y="206" text-anchor="middle" font-size="10" fill="var(--text-muted, #888)">TCP :7000 / UDP :7001</text>
+  </g>
+
+  <!-- node-2 top-right -->
+  <g>
+    <rect x="600" y="150" width="150" height="64" rx="10" fill="var(--surface-1, #f5f5f5)" stroke="var(--border, #ccc)"></rect>
+    <text x="675" y="176" text-anchor="middle" font-size="13" font-weight="700" fill="var(--text-primary, #111)">node-2</text>
+    <text x="675" y="193" text-anchor="middle" font-size="10" fill="var(--text-muted, #888)">replica for K</text>
+    <text x="675" y="206" text-anchor="middle" font-size="10" fill="var(--text-muted, #888)">TCP :7000 / UDP :7001</text>
+  </g>
+
+  <!-- node-3 middle-right -->
+  <g>
+    <rect x="650" y="320" width="150" height="64" rx="10" fill="var(--surface-1, #f5f5f5)" stroke="var(--border, #ccc)"></rect>
+    <text x="725" y="346" text-anchor="middle" font-size="13" font-weight="700" fill="var(--text-primary, #111)">node-3</text>
+    <text x="725" y="363" text-anchor="middle" font-size="10" fill="var(--text-muted, #888)">replica for K</text>
+    <text x="725" y="376" text-anchor="middle" font-size="10" fill="var(--text-muted, #888)">TCP :7000 / UDP :7001</text>
+  </g>
+
+  <!-- node-4 bottom-left -->
+  <g>
+    <rect x="330" y="440" width="150" height="64" rx="10" fill="var(--surface-1, #f5f5f5)" stroke="var(--border, #ccc)"></rect>
+    <text x="405" y="466" text-anchor="middle" font-size="13" font-weight="700" fill="var(--text-primary, #111)">node-4</text>
+    <text x="405" y="483" text-anchor="middle" font-size="10" fill="var(--text-muted, #888)">not a replica for K</text>
+    <text x="405" y="496" text-anchor="middle" font-size="10" fill="var(--text-muted, #888)">TCP :7000 / UDP :7001</text>
+  </g>
+
+  <!-- node-5 middle-left -->
+  <g>
+    <rect x="60" y="320" width="150" height="64" rx="10" fill="var(--surface-1, #f5f5f5)" stroke="var(--border, #ccc)"></rect>
+    <text x="135" y="346" text-anchor="middle" font-size="13" font-weight="700" fill="var(--text-primary, #111)">node-5</text>
+    <text x="135" y="363" text-anchor="middle" font-size="10" fill="var(--text-muted, #888)">not a replica for K</text>
+    <text x="135" y="376" text-anchor="middle" font-size="10" fill="var(--text-muted, #888)">TCP :7000 / UDP :7001</text>
+  </g>
+
+  <!-- Gossip mesh: dashed lines between all pairs (UDP control plane) -->
+  <g stroke="var(--border-strong, #aaa)" stroke-width="1" stroke-dasharray="3,4" fill="none">
+    <line x1="225" y1="214" x2="675" y2="182"></line>
+    <line x1="225" y1="214" x2="725" y2="352"></line>
+    <line x1="225" y1="214" x2="405" y2="470"></line>
+    <line x1="225" y1="214" x2="135" y2="352"></line>
+    <line x1="675" y1="182" x2="725" y2="352"></line>
+    <line x1="675" y1="214" x2="405" y2="452"></line>
+    <line x1="675" y1="182" x2="135" y2="352"></line>
+    <line x1="725" y1="352" x2="405" y2="470"></line>
+    <line x1="135" y1="352" x2="405" y2="470"></line>
+    <line x1="135" y1="352" x2="725" y2="352"></line>
+  </g>
+
+  <!-- Replication arrows: node-1 (primary) -> node-2, node-3 (solid, accent) -->
+  <line x1="290" y1="175" x2="605" y2="175" stroke="var(--text-accent, #2563eb)" stroke-width="2" marker-end="url(#arrow-accent)"></line>
+  <line x1="270" y1="212" x2="660" y2="330" stroke="var(--text-accent, #2563eb)" stroke-width="2" marker-end="url(#arrow-accent)"></line>
+  <text x="440" y="165" text-anchor="middle" font-size="11" fill="var(--text-accent, #2563eb)">replicate ISET (async or quorum W)</text>
+
+  <!-- Legend -->
+  <g font-size="11" fill="var(--text-secondary, #666)">
+    <line x1="60" y1="560" x2="95" y2="560" stroke="var(--text-accent, #2563eb)" stroke-width="2" marker-end="url(#arrow-accent)"></line>
+    <text x="105" y="564">Data plane: TCP write/replicate to a key's replica set</text>
+
+    <line x1="60" y1="585" x2="95" y2="585" stroke="var(--border-strong, #aaa)" stroke-width="1" stroke-dasharray="3,4"></line>
+    <text x="105" y="589">Control plane: UDP gossip (SWIM probe/suspect/dead), full mesh</text>
+
+    <rect x="60" y="600" width="18" height="12" fill="var(--surface-2, #eef2ff)" stroke="var(--text-accent, #2563eb)" stroke-width="1.5"></rect>
+    <text x="85" y="610">Primary for key K (computed via consistent hash ring, ~150 vnodes/node)</text>
+  </g>
+</svg>
