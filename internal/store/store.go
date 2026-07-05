@@ -1,52 +1,164 @@
-// Package store implements HydraCache's in-memory key-value store.
+// Package store implements HydraCache's in-memory key-value store: a
+// sharded, thread-safe map with TTL expiry and per-shard LRU eviction.
 //
-// M0 scope: a single concurrent-safe map guarded by one RWMutex. This is the
-// Go concurrency warm-up — sharding, TTL, and LRU eviction land in M1
-// (internal/store/shard.go) once the concurrency primitives are second
-// nature. Keeping this file tiny and single-lock makes it easy to reason
-// about correctness before optimizing for contention.
+// Design (see PLAN.md §4.2-§4.4 for full rationale):
+//   - 256 shards, each an independent map+RWMutex+LRU list. Sharding turns
+//     one hot lock into 256 nearly-uncontended ones.
+//   - LRU state lives inside the same lock as the map, so every mutation
+//     is atomic under exactly one lock — no lock-ordering bugs between a
+//     "data mutex" and a separate "LRU mutex".
+//   - TTL is lazy (checked on read) plus an active sampler goroutine, the
+//     same two-pronged approach Redis uses, to avoid a per-key timer heap.
 package store
 
-import "sync"
+import (
+	"context"
+	"hash/fnv"
+	"time"
+)
 
-// Store is a thread-safe string-keyed byte-value map.
+const numShards = 256
+
+// Store is a sharded, concurrent-safe, TTL-aware, LRU-evicting key-value
+// store. It is the single-node data plane; clustering, replication, and
+// consistent hashing across nodes are separate layers built on top of it.
 type Store struct {
-	mu    sync.RWMutex
-	items map[string][]byte
+	shards [numShards]*shard
+	clock  *Clock
 }
 
-// New returns an empty Store ready for concurrent use.
+// Stats summarizes store-wide counters, aggregated across all shards.
+type Stats struct {
+	Keys        int
+	Hits        uint64
+	Misses      uint64
+	Evictions   uint64
+	Expirations uint64
+	Bytes       int64
+}
+
+const defaultMaxBytes = 64 << 20 // 64 MiB total, split evenly across shards
+
+// New returns a Store with a default 64 MiB capacity, evenly divided across
+// shards, versioning writes as node id 0.
 func New() *Store {
-	return &Store{
-		items: make(map[string][]byte),
+	return NewWithCapacity(defaultMaxBytes, 0)
+}
+
+// NewWithCapacity returns a Store capped at maxBytes total (approximate —
+// eviction is per-shard, so real-world skew across keys means the true cap
+// can run slightly over or under maxBytes; documented, not hidden).
+// nodeID stamps every write's Version and only matters once replication
+// (M3+) is in play; a single standalone node can pass 0.
+func NewWithCapacity(maxBytes int64, nodeID uint16) *Store {
+	perShard := maxBytes / numShards
+	s := &Store{clock: NewClock(nodeID)}
+	for i := range s.shards {
+		s.shards[i] = newShard(perShard)
 	}
+	return s
 }
 
-// Set stores val under key, overwriting any existing value.
-func (s *Store) Set(key string, val []byte) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.items[key] = val
+func shardIndex(key string) uint32 {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(key)) // fnv.Write never returns an error
+	return h.Sum32() % numShards
 }
 
-// Get returns the value stored under key and whether it was found.
+func (s *Store) shardFor(key string) *shard {
+	return s.shards[shardIndex(key)]
+}
+
+// Set stores val under key. ttl <= 0 means the key never expires.
+func (s *Store) Set(key string, val []byte, ttl time.Duration) {
+	s.shardFor(key).set(key, val, ttl, s.clock.Now())
+}
+
+// Get returns the value stored under key and whether it was found (and not
+// expired).
 func (s *Store) Get(key string) ([]byte, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	val, ok := s.items[key]
-	return val, ok
+	return s.shardFor(key).get(key)
 }
 
-// Delete removes key from the store. It is a no-op if key is absent.
+// Delete removes key. It is a no-op if key is absent or already expired.
 func (s *Store) Delete(key string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.items, key)
+	s.shardFor(key).delete(key)
 }
 
-// Len returns the number of keys currently stored.
-func (s *Store) Len() int {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return len(s.items)
+// TTL returns the remaining time-to-live for key. The second return value
+// is false if key does not exist (or has expired); a returned duration of
+// -1 with ok=true means the key exists but has no expiry set.
+func (s *Store) TTL(key string) (time.Duration, bool) {
+	return s.shardFor(key).ttl(key)
+}
+
+// Stats aggregates counters across all shards.
+func (s *Store) Stats() Stats {
+	var st Stats
+	for _, sh := range s.shards {
+		sh.mu.RLock()
+		st.Keys += len(sh.items)
+		st.Hits += sh.hits
+		st.Misses += sh.misses
+		st.Evictions += sh.evictions
+		st.Expirations += sh.expirations
+		st.Bytes += sh.bytes
+		sh.mu.RUnlock()
+	}
+	return st
+}
+
+// sweeperConfig bundles the tunables for RunSweeper so tests can run a much
+// faster sweep loop than production without changing the algorithm.
+type sweeperConfig struct {
+	interval        time.Duration
+	shardsPerTick   int
+	samplePerShard  int
+	resweepFraction float64
+	maxResweeps     int
+}
+
+var defaultSweeperConfig = sweeperConfig{
+	interval:        250 * time.Millisecond,
+	shardsPerTick:   4,
+	samplePerShard:  20,
+	resweepFraction: 0.25,
+	maxResweeps:     10, // hard cap so a pathological shard can't spin forever
+}
+
+// RunSweeper actively expires stale keys in the background so that TTLs on
+// keys nobody happens to Get are still eventually reclaimed. It blocks
+// until ctx is canceled, so callers should run it in its own goroutine.
+//
+// Each tick it samples a handful of shards; if more than 25% of a shard's
+// sample was expired, it resamples that shard immediately (up to a cap) on
+// the theory that a shard which is mostly-expired right now probably still
+// has more expired keys worth reclaiming before the next tick — the same
+// heuristic Redis's activeExpireCycle uses.
+func (s *Store) RunSweeper(ctx context.Context) {
+	s.runSweeper(ctx, defaultSweeperConfig)
+}
+
+func (s *Store) runSweeper(ctx context.Context, cfg sweeperConfig) {
+	ticker := time.NewTicker(cfg.interval)
+	defer ticker.Stop()
+
+	next := 0
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			for i := 0; i < cfg.shardsPerTick; i++ {
+				sh := s.shards[(next+i)%numShards]
+				for r := 0; r < cfg.maxResweeps; r++ {
+					sampled, expired := sh.sweepSample(cfg.samplePerShard)
+					if sampled == 0 || float64(expired) < float64(sampled)*cfg.resweepFraction {
+						break
+					}
+				}
+			}
+			next = (next + cfg.shardsPerTick) % numShards
+		}
+	}
 }
