@@ -231,6 +231,50 @@ func TestRunSweeperReclaimsExpiredKeys(t *testing.T) {
 	t.Fatalf("sweeper did not reclaim all expired keys in time; Stats() = %+v", s.Stats())
 }
 
+func TestKeysReturnsAllNonExpiredKeys(t *testing.T) {
+	s := New()
+	s.Set("a", []byte("1"), 0)
+	s.Set("b", []byte("2"), 0)
+	s.Set("expired", []byte("3"), 5*time.Millisecond)
+	time.Sleep(20 * time.Millisecond)
+
+	keys := s.Keys()
+	found := map[string]bool{}
+	for _, k := range keys {
+		found[k] = true
+	}
+	if !found["a"] || !found["b"] {
+		t.Fatalf("Keys() = %v, want it to contain a and b", keys)
+	}
+	if found["expired"] {
+		t.Fatalf("Keys() = %v, want expired key excluded", keys)
+	}
+}
+
+func TestGetWithExpiryPreservesAbsoluteInstant(t *testing.T) {
+	s := New()
+	future := time.Now().Add(time.Hour).UnixNano()
+	s.SetAt("k", []byte("v"), future)
+
+	val, expiryAt, ok := s.GetWithExpiry("k")
+	if !ok {
+		t.Fatal("GetWithExpiry: want found")
+	}
+	if string(val) != "v" {
+		t.Fatalf("GetWithExpiry val = %q, want v", val)
+	}
+	if expiryAt != future {
+		t.Fatalf("GetWithExpiry expiryAt = %d, want %d (unchanged)", expiryAt, future)
+	}
+}
+
+func TestGetWithExpiryMissing(t *testing.T) {
+	s := New()
+	if _, _, ok := s.GetWithExpiry("nope"); ok {
+		t.Fatal("GetWithExpiry on missing key: want not found")
+	}
+}
+
 func TestLen(t *testing.T) {
 	s := New()
 	if st := s.Stats(); st.Keys != 0 {

@@ -95,6 +95,71 @@ func (srv *Server) replicationFactor() int {
 	return 1
 }
 
+// Rebalance re-derives every locally-held key's replica set under
+// newRing and pushes each key to every OTHER address in that set — not
+// just when this node happens to be the primary. That distinction
+// matters more than it looks: after a node crashes and restarts empty,
+// it IS still every affected key's primary under an unchanged ring, so
+// "only the primary pushes" would have the revived node try to push its
+// own (empty) copies to itself and nowhere else, restoring nothing. Any
+// replica-set member that actually holds a copy pushing it to the rest
+// of the set is what recovers a crashed-and-restarted primary's data —
+// this is the anti-entropy half of rebalancing, and it uses the same
+// fire-and-forget ISET/IDEL path replicated writes already use.
+//
+// Call this after SetRing whenever membership changes (main.go's gossip
+// OnChange hook does exactly that). It's what makes a killed-then-
+// restarted node's data reappear even though the process itself has no
+// persistence (PLAN.md's deliberate choice): the OTHER nodes that still
+// hold copies notice, on their own next ring rebuild, that the revived
+// node is in some keys' replica sets again, and push their copies to it
+// — no special "this node rejoined" signal is needed, because a plain
+// "am I primary for this key under the CURRENT ring" scan produces the
+// right behavior uniformly for joins, rejoins, and failures alike.
+//
+// Simplifications relative to PLAN.md §4.8's full design, honestly
+// documented rather than hidden: this pushes ALL locally-primaried keys
+// on EVERY ring change rather than diffing old vs. new replica sets and
+// sending only what changed, there's no throttling/batching of the
+// transfer, and there's a brief window right after a ring change where a
+// node can be listed as a key's primary before rebalancing has actually
+// delivered that key to it (a real GET in that window sees a miss, not
+// an error — PLAN.md's real JOINING-state gate is the fix for that,
+// deferred here). At this project's scale (a demo cluster, not millions
+// of keys) the cost of the blunter approach is negligible; the
+// dual-ownership window and Merkle-tree anti-entropy in PLAN.md remain
+// documented future work.
+func (srv *Server) Rebalance(newRing *ring.Ring) {
+	if newRing == nil || srv.selfAddr == "" {
+		return
+	}
+	rf := srv.replicationFactor()
+
+	for _, key := range srv.store.Keys() {
+		replicas := newRing.Lookup(key, rf)
+		val, expiryAt, ok := srv.store.GetWithExpiry(key)
+		if !ok {
+			continue // expired or evicted between Keys() and now
+		}
+		srv.pushToReplicas(key, val, expiryAt, replicas)
+	}
+}
+
+// pushToReplicas sends key/val (with its exact absolute expiry) to every
+// address in replicas except this node itself. Unlike replicateSet (used
+// on the write-coordination path, where replicas[0] is always self by
+// construction), the caller here may or may not be replicas[0] — or may
+// no longer be in replicas at all — so every entry is checked rather
+// than assuming a position.
+func (srv *Server) pushToReplicas(key string, val []byte, expiryAt int64, replicas []string) {
+	for _, addr := range replicas {
+		if addr == srv.selfAddr {
+			continue
+		}
+		go srv.sendInternal(addr, "ISET", []byte(key), val, []byte(strconv.FormatInt(expiryAt, 10)))
+	}
+}
+
 // Serve binds the listener and accepts connections until ctx is canceled
 // or an unrecoverable accept error occurs. It blocks until shutdown
 // completes, so callers typically run it in its own goroutine.

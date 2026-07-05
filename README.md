@@ -2,16 +2,18 @@
 
 *A self-healing distributed cache, built from scratch in Go.*
 
-**Status: M4 — gossip failure detection.** Nodes run a SWIM-lite protocol
-over UDP (probe → indirect probe → SUSPECT → DEAD, with incarnation-based
-refutation) and automatically rebuild the hash ring the moment a peer is
-declared dead — no operator, no manual `-peers` edit. Verified against
-the real binary: `kill`-ing a node's process mid-traffic under 500 req/s
-of load produces **zero failed requests** (only retries) while the
-survivors detect it and reroute within a few seconds. Zero-downtime
-rejoin/rebalancing on a node's return lands in M5. See
-[`PLAN.md`](../HYDRACACHE_PLAN.md) for the full architecture, milestone
-schedule (M0–M8), and design-decision rationale.
+**Status: M5 — zero-downtime rejoin + rebalancing. Core spec (M0–M5)
+complete.** Nodes run SWIM-lite gossip over UDP to detect failures and
+rebuild the hash ring automatically (M4); on every ring change, any node
+holding a copy of a key pushes it to that key's current replica set, so a
+crashed-and-restarted node (no persistence, deliberately) gets its data
+back with zero operator action. Verified against real processes: killed
+a node mid-cluster, confirmed live reads kept succeeding throughout,
+restarted it from scratch, and watched its exact original key count
+reappear via automatic gossip-triggered rebalancing — direct reads
+against the revived node succeeded from its own local store, not via
+fallback. See [`PLAN.md`](../HYDRACACHE_PLAN.md) for the full
+architecture, milestone schedule (M0–M8), and design-decision rationale.
 
 ## Pitch
 
@@ -27,13 +29,16 @@ you need it, eventual when you need speed.
 
 ```
 cmd/hydracache/      node binary: flags for standalone or clustered mode
-internal/store/      sharded (256-way), TTL-aware, LRU-evicting KV store
+internal/store/      sharded (256-way), TTL-aware, LRU-evicting KV store;
+                     Keys()/GetWithExpiry() power the rebalance scan
 internal/protocol/   hand-rolled RESP-like wire codec (SET/GET/DEL/TTL/STATS)
 internal/server/     goroutine-per-connection TCP server; any-node
                      forwarding to a key's replica set (SetRing +
                      SetReplicationFactor); primary coordinates writes
                      and async-replicates to secondaries; reads fall
-                     back to a secondary if the primary is unreachable
+                     back to a secondary if the primary is unreachable;
+                     Rebalance() pushes locally-held keys to every
+                     current replica on a ring change (M5)
 internal/ring/       consistent hashing with ~150 virtual nodes/physical
                      node; immutable snapshots swapped via atomic.Pointer
 internal/cluster/    SWIM-lite membership over UDP: pure precedence state
@@ -78,7 +83,9 @@ go run ./cmd/hydracache -addr=:7002 -advertise-addr=127.0.0.1:7002 -peers=127.0.
 
 Kill one node's process and watch the other's log — within a few seconds
 you'll see `SUSPECT`, then `DEAD`, then an automatic ring rebuild, with no
-config change and no restart of the survivors.
+config change and no restart of the survivors. Restart the killed node
+(same command, same address) and its data reappears automatically as
+survivors rebalance-push it back — no rejoin flag, no manual step.
 
 Via [Task](https://taskfile.dev/):
 

@@ -163,6 +163,42 @@ func (s *shard) ttl(key string) (time.Duration, bool) {
 	return time.Duration(e.expiryAt - now), true
 }
 
+// getWithExpiry reads key's value AND its absolute expiry instant,
+// without touching LRU order — used by rebalancing (M5) to push a key to
+// a new replica with the SAME expiry instant it already has, rather than
+// fabricating a new relative TTL that would drift from the original.
+// Deliberately not a cache "touch": a rebalance scan walking every local
+// key must not perturb what real client traffic considers recently used.
+func (s *shard) getWithExpiry(key string) (val []byte, expiryAt int64, ok bool) {
+	now := time.Now().UnixNano()
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	e, found := s.items[key]
+	if !found || e.tombstone || e.expired(now) {
+		return nil, 0, false
+	}
+	return e.val, e.expiryAt, true
+}
+
+// keys returns a snapshot of every non-expired, non-tombstone key in this
+// shard, for rebalancing's "scan everything I hold" pass (M5).
+func (s *shard) keys() []string {
+	now := time.Now().UnixNano()
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	out := make([]string, 0, len(s.items))
+	for k, e := range s.items {
+		if !e.tombstone && !e.expired(now) {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
 // delete removes key outright. M1 has no replication, so a plain delete is
 // correct here; M6 replaces this with a versioned tombstone (see
 // PLAN.md §4.6) so that DEL propagates safely instead of getting

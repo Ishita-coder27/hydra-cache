@@ -62,6 +62,12 @@ func main() {
 			must(err)
 		}
 		doLoad(strings.Split(os.Args[2], ","), time.Duration(secs)*time.Second, reqPerSec)
+	case "stats":
+		if len(os.Args) < 3 {
+			fmt.Fprintln(os.Stderr, "usage: smoketest stats <port,port,...>")
+			os.Exit(2)
+		}
+		doStats(strings.Split(os.Args[2], ","))
 	default:
 		fmt.Fprintf(os.Stderr, "unknown mode %q\n", os.Args[1])
 		os.Exit(2)
@@ -132,6 +138,26 @@ func doLoad(ports []string, duration time.Duration, reqPerSec int) {
 		ok, failed, retried, 100*float64(failed)/float64(ok+failed))
 	if failed > 0 {
 		os.Exit(1)
+	}
+}
+
+func doStats(ports []string) {
+	tr := transport.NewTCP()
+	ctx := context.Background()
+	for _, p := range ports {
+		addr := "127.0.0.1:" + strings.TrimSpace(p)
+		c, err := client.Dial(ctx, tr, addr)
+		if err != nil {
+			fmt.Printf("%s: DIAL ERROR: %v\n", addr, err)
+			continue
+		}
+		stats, err := c.Stats()
+		c.Close()
+		if err != nil {
+			fmt.Printf("%s: ERROR: %v\n", addr, err)
+			continue
+		}
+		fmt.Printf("%s: %s\n", addr, stats)
 	}
 }
 

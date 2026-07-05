@@ -1,9 +1,9 @@
 // Command hydracache runs a single HydraCache cluster node.
 //
-// M4 status: gossip-based failure detection (SWIM-lite) drives the hash
-// ring automatically — kill a node's process and the survivors detect it
-// and reroute within a few seconds, with no operator action. Dynamic
-// JOIN/rebalancing on rejoin (not just detection) lands in M5. See
+// M5 status: gossip-driven failure detection (M4) plus rebalancing on
+// every ring change — a node that crashes and restarts (no persistence,
+// deliberately) gets its data pushed back to it automatically by
+// whichever peers still hold copies, with zero operator action. See
 // PLAN.md for the full milestone schedule.
 package main
 
@@ -114,6 +114,14 @@ func main() {
 		r := ring.Build(aliveTCP, *vnodes)
 		srv.SetRing(r, self)
 		log.Printf("cluster: ring rebuilt — %d/%d nodes alive: %v", len(aliveTCP), len(peerList), aliveTCP)
+
+		// Rebalance on every change, not just joins: a node coming back
+		// from DEAD is indistinguishable, from this callback's point of
+		// view, from a brand-new node joining — both cases need the keys
+		// they're now responsible for pushed to them by whoever already
+		// has copies. Runs in its own goroutine because OnChange must not
+		// block the gossiper, and a full local-key scan can take a moment.
+		go srv.Rebalance(r)
 	}
 	gossiper.OnChange = rebuildRing
 	rebuildRing(membership.AliveAddrs()) // seed the initial (optimistic) ring before probing has run

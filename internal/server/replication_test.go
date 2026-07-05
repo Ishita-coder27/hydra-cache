@@ -21,6 +21,8 @@ type replicatedCluster struct {
 	network  *transport.Network
 	addrs    []string
 	ring     *ring.Ring
+	rf       int
+	servers  []*Server
 	cancels  []context.CancelFunc
 	serveErr []chan error
 	alive    []bool
@@ -33,6 +35,8 @@ func newReplicatedCluster(t *testing.T, n, rf int) *replicatedCluster {
 		t:        t,
 		network:  transport.NewNetwork(),
 		addrs:    make([]string, n),
+		rf:       rf,
+		servers:  make([]*Server, n),
 		cancels:  make([]context.CancelFunc, n),
 		serveErr: make([]chan error, n),
 		alive:    make([]bool, n),
@@ -43,24 +47,51 @@ func newReplicatedCluster(t *testing.T, n, rf int) *replicatedCluster {
 	c.ring = ring.Build(c.addrs, ring.DefaultVirtualNodes)
 
 	for i := 0; i < n; i++ {
-		c.startNode(i, rf)
+		c.startNode(i, store.New())
 	}
 	time.Sleep(20 * time.Millisecond)
 	return c
 }
 
-func (c *replicatedCluster) startNode(i, rf int) {
+func (c *replicatedCluster) startNode(i int, s *store.Store) {
 	ctx, cancel := context.WithCancel(context.Background())
 	c.cancels[i] = cancel
 	c.serveErr[i] = make(chan error, 1)
 	c.alive[i] = true
 
 	nodeTransport := c.network.Node(c.addrs[i])
-	srv := New(nodeTransport, c.addrs[i], store.New())
+	srv := New(nodeTransport, c.addrs[i], s)
 	srv.SetRing(c.ring, c.addrs[i])
-	srv.SetReplicationFactor(rf)
+	srv.SetReplicationFactor(c.rf)
+	c.servers[i] = srv
 
 	go func() { c.serveErr[i] <- srv.Serve(ctx) }()
+}
+
+// revive restarts node i as a brand-new process would: a fresh, EMPTY
+// store bound to the same address (no persistence, per PLAN.md's
+// deliberate choice — see internal/store package doc). Callers still
+// need to call rebalanceAll (or Rebalance on whichever nodes should
+// notice) to actually push its lost data back to it; revive alone only
+// brings the process back up.
+func (c *replicatedCluster) revive(i int) {
+	c.t.Helper()
+	if c.alive[i] {
+		c.t.Fatalf("revive(%d): node is already alive", i)
+	}
+	c.startNode(i, store.New())
+	time.Sleep(20 * time.Millisecond)
+}
+
+// rebalanceAll calls Rebalance(ring) on every currently-alive node,
+// simulating what main.go's gossip OnChange hook does on every node
+// independently after a real membership change.
+func (c *replicatedCluster) rebalanceAll() {
+	for i, alive := range c.alive {
+		if alive {
+			c.servers[i].Rebalance(c.ring)
+		}
+	}
 }
 
 // kill stops node i's accept loop and closes its listener, simulating a

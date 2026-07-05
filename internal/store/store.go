@@ -104,6 +104,29 @@ func (s *Store) Delete(key string) {
 	s.shardFor(key).delete(key)
 }
 
+// GetWithExpiry returns key's value along with its absolute expiry
+// instant (0 = no expiry), without affecting LRU order. Rebalancing (M5)
+// uses this to migrate a key to a new replica carrying its EXACT existing
+// expiry instant, rather than computing a fresh one that would drift from
+// the original — the same principle as SetAt.
+func (s *Store) GetWithExpiry(key string) (val []byte, expiryAt int64, ok bool) {
+	return s.shardFor(key).getWithExpiry(key)
+}
+
+// Keys returns a snapshot of every key currently in the store (across all
+// shards), for rebalancing's local-scan pass. This is O(n) in the number
+// of keys and takes a read lock per shard in turn — fine at this
+// project's scale; a store holding many millions of keys would want an
+// incremental/cursor-based scan instead (documented future work, same
+// spirit as PLAN.md's Merkle-tree anti-entropy stretch goal).
+func (s *Store) Keys() []string {
+	var out []string
+	for _, sh := range s.shards {
+		out = append(out, sh.keys()...)
+	}
+	return out
+}
+
 // TTL returns the remaining time-to-live for key. The second return value
 // is false if key does not exist (or has expired); a returned duration of
 // -1 with ok=true means the key exists but has no expiry set.
