@@ -19,6 +19,18 @@ import (
 
 const numShards = 256
 
+// tombstoneTTL bounds how long a deleted key's tombstone marker sticks
+// around before the existing TTL machinery (lazy check + active sweeper)
+// physically reclaims it. Without SOME expiry, a DEL missing one replica
+// (a common enough occurrence — that's what hinted handoff and rebalance
+// exist to eventually fix) risks looking permanent; with one, an
+// unusually late-arriving stale write has a bounded window in which it
+// could resurrect the key by racing the tombstone's own propagation — a
+// documented, accepted tradeoff, and the same one Cassandra/Dynamo-style
+// systems make (their "gc_grace_period" is the same idea at a different
+// timescale).
+const tombstoneTTL = time.Hour
+
 // Store is a sharded, concurrent-safe, TTL-aware, LRU-evicting key-value
 // store. It is the single-node data plane; clustering, replication, and
 // consistent hashing across nodes are separate layers built on top of it.
@@ -89,8 +101,16 @@ func (s *Store) Set(key string, val []byte, ttl time.Duration) {
 // slightly different expiry instant — a small but real correctness bug.
 // Fixing the instant at the coordinator confines clock skew to a one-time
 // offset instead of compounding it.
-func (s *Store) SetAt(key string, val []byte, expiryAt int64) {
-	s.shardFor(key).set(key, val, expiryAt, s.clock.Now())
+// SetAt returns the Version it stamped the write with, so a coordinator
+// can propagate the EXACT SAME version to replicas (replication) or to
+// every current replica-set member (rebalancing) — the receiving side's
+// "apply if newer" check needs a real version to compare against, not a
+// freshly re-minted one that would make every replica's copy look like
+// an independent, later write.
+func (s *Store) SetAt(key string, val []byte, expiryAt int64) Version {
+	v := s.clock.Now()
+	s.shardFor(key).applyIfNewer(key, val, expiryAt, v, false)
+	return v
 }
 
 // Get returns the value stored under key and whether it was found (and not
@@ -99,9 +119,41 @@ func (s *Store) Get(key string) ([]byte, bool) {
 	return s.shardFor(key).get(key)
 }
 
-// Delete removes key. It is a no-op if key is absent or already expired.
-func (s *Store) Delete(key string) {
-	s.shardFor(key).delete(key)
+// Delete replaces key with a tombstone — a versioned marker, not an
+// immediate physical removal — so that a DEL propagates as safely as a
+// SET: a stale write from another replica arriving after the fact will
+// lose to the tombstone's version (via the same "apply if newer" rule
+// SetAt uses) instead of silently resurrecting the deleted key. The
+// tombstone itself expires after tombstoneTTL via the store's ordinary
+// TTL machinery — no separate garbage-collection path needed.
+//
+// Returns the version and absolute expiry it stamped the tombstone with,
+// for the same reason SetAt does: a coordinator propagates this EXACT
+// pair to replicas, not a freshly computed one.
+func (s *Store) Delete(key string) (version Version, expiryAt int64) {
+	expiryAt = time.Now().Add(tombstoneTTL).UnixNano()
+	version = s.clock.Now()
+	s.shardFor(key).applyIfNewer(key, nil, expiryAt, version, true)
+	return version, expiryAt
+}
+
+// ApplyIfNewer applies an already-versioned write or tombstone — the
+// entry point for anything that isn't this node acting as the write's
+// original coordinator: replica writes (ISET/IDEL), hinted-handoff
+// replay, and rebalance pushes all go through here instead of Set/Delete,
+// because they carry a version some OTHER node already minted and must
+// be compared against, not overwritten with a fresh local timestamp.
+//
+// It witnesses the incoming version's timestamp on this node's own clock
+// (Clock.Witness) whenever it applies, so a coordinator's later fresh
+// writes always sort after anything it has received — the HLC half that
+// keeps LWW correct across clock skew.
+func (s *Store) ApplyIfNewer(key string, val []byte, expiryAt int64, version Version, tombstone bool) bool {
+	applied := s.shardFor(key).applyIfNewer(key, val, expiryAt, version, tombstone)
+	if applied {
+		s.clock.Witness(version.Ms)
+	}
+	return applied
 }
 
 // GetWithExpiry returns key's value along with its absolute expiry
@@ -127,6 +179,28 @@ func (s *Store) Keys() []string {
 	return out
 }
 
+// AllKeys is like Keys but includes tombstoned (deleted-but-not-yet-
+// reclaimed) keys — what anti-entropy/rebalancing (M6) scans, so that a
+// node catching up learns about deletions it missed, not just live
+// values. See GetEntry to read what's actually stored under each key.
+func (s *Store) AllKeys() []string {
+	var out []string
+	for _, sh := range s.shards {
+		out = append(out, sh.allKeys()...)
+	}
+	return out
+}
+
+// GetEntry reads everything needed to replicate or repair key elsewhere:
+// its value, absolute expiry, version, and tombstone status. ok is false
+// only if key is entirely absent or has physically expired; a live
+// tombstone (not yet past tombstoneTTL) reports ok=true with
+// tombstone=true and val=nil, unlike Get/GetWithExpiry which treat a
+// tombstone as a plain miss.
+func (s *Store) GetEntry(key string) (val []byte, expiryAt int64, version Version, tombstone bool, ok bool) {
+	return s.shardFor(key).getEntry(key)
+}
+
 // TTL returns the remaining time-to-live for key. The second return value
 // is false if key does not exist (or has expired); a returned duration of
 // -1 with ok=true means the key exists but has no expiry set.
@@ -134,12 +208,16 @@ func (s *Store) TTL(key string) (time.Duration, bool) {
 	return s.shardFor(key).ttl(key)
 }
 
-// Stats aggregates counters across all shards.
+// Stats aggregates counters across all shards. Keys counts only live
+// (non-tombstone, non-expired) entries — a client's successful DEL
+// should make STATS' key count drop immediately, not linger until the
+// tombstone's TTL physically reclaims it an hour later.
 func (s *Store) Stats() Stats {
 	var st Stats
 	for _, sh := range s.shards {
+		st.Keys += sh.liveCount()
+
 		sh.mu.RLock()
-		st.Keys += len(sh.items)
 		st.Hits += sh.hits
 		st.Misses += sh.misses
 		st.Evictions += sh.evictions

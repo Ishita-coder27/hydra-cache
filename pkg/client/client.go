@@ -46,11 +46,23 @@ func (c *Client) Close() error {
 	return c.conn.Close()
 }
 
-// Set stores val under key. ttl <= 0 means no expiry.
+// Set stores val under key. ttl <= 0 means no expiry. Equivalent to
+// SetW(key, val, ttl, 0) — the default fire-and-forget replication path.
 func (c *Client) Set(key string, val []byte, ttl time.Duration) error {
+	return c.SetW(key, val, ttl, 0)
+}
+
+// SetW is Set with an explicit write-quorum W: the coordinator waits for
+// W total acks (including its own local apply) before replying, instead
+// of the W<=1 default's fire-and-forget async replication. See PLAN.md
+// §4.6/§11 Q4 for what W actually buys you and what it costs in latency.
+func (c *Client) SetW(key string, val []byte, ttl time.Duration, w int) error {
 	args := [][]byte{[]byte("SET"), []byte(key), val}
 	if ttl > 0 {
 		args = append(args, []byte("EX"), []byte(fmt.Sprintf("%d", int64(ttl/time.Second))))
+	}
+	if w > 0 {
+		args = append(args, []byte("W"), []byte(fmt.Sprintf("%d", w)))
 	}
 	reply, err := c.roundTrip(args...)
 	if err != nil {
@@ -60,9 +72,22 @@ func (c *Client) Set(key string, val []byte, ttl time.Duration) error {
 }
 
 // Get retrieves the value stored under key. It returns ErrNotFound if the
-// key does not exist or has expired.
+// key does not exist or has expired. Equivalent to GetR(key, 0) — the
+// default cheap single-local-read path.
 func (c *Client) Get(key string) ([]byte, error) {
-	reply, err := c.roundTrip([]byte("GET"), []byte(key))
+	return c.GetR(key, 0)
+}
+
+// GetR is Get with an explicit read-quorum R: the coordinator queries R
+// replicas and returns the highest-versioned answer among them,
+// triggering read repair on any replica that responded with something
+// stale. R<=1 is the M3/M4 default: answer from local storage only.
+func (c *Client) GetR(key string, r int) ([]byte, error) {
+	args := [][]byte{[]byte("GET"), []byte(key)}
+	if r > 0 {
+		args = append(args, []byte("R"), []byte(fmt.Sprintf("%d", r)))
+	}
+	reply, err := c.roundTrip(args...)
 	if err != nil {
 		return nil, err
 	}

@@ -54,10 +54,37 @@ type Server struct {
 	ring     atomic.Pointer[ring.Ring]
 	rf       atomic.Int32 // replication factor; 0 (unset) behaves as 1
 
+	hintsMu   sync.Mutex
+	hints     map[string][]hint // addr -> queued writes that failed to deliver, awaiting redelivery
+	hintDrops atomic.Uint64
+
 	mu       sync.Mutex
 	listener transport.Listener
 	conns    map[net.Conn]struct{} // tracked only for graceful Shutdown
 }
+
+// hint is one write this node tried and failed to deliver to a replica,
+// queued for redelivery once that replica is seen alive again (PLAN.md
+// §4.6's hinted handoff). Delivery is just a replay of the ordinary
+// ISET/IDEL path — safe to redeliver any number of times, including
+// after it already succeeded some other way (a later Rebalance pass, for
+// instance), because the receiving side's apply-if-newer check makes a
+// redundant delivery a no-op rather than a regression.
+type hint struct {
+	key       string
+	val       []byte
+	expiryAt  int64
+	version   store.Version
+	tombstone bool
+}
+
+// maxHintsPerTarget bounds memory if a replica stays down a long time;
+// PLAN.md §4.6 calls this out explicitly ("bounded per-target buffer...
+// drop-oldest with a metric"). Dropping a hint isn't silent data loss on
+// its own — Rebalance's broader resync pass is the correctness backstop
+// that still recovers a dropped write once the target is reachable
+// again; the hint queue only exists to make that recovery faster.
+const maxHintsPerTarget = 1000
 
 // New returns a Server that will listen on addr using tr once Serve is
 // called, dispatching commands against s. Until SetRing is called, the
@@ -135,28 +162,39 @@ func (srv *Server) Rebalance(newRing *ring.Ring) {
 	}
 	rf := srv.replicationFactor()
 
-	for _, key := range srv.store.Keys() {
+	// AllKeys (not Keys) includes tombstones: a revived node must learn
+	// about deletions it missed while dead, or a stale live copy
+	// lingering on some other replica could resurrect the key on it —
+	// exactly what versioned tombstones exist to prevent, but only if
+	// the tombstone itself gets propagated the same way a live value
+	// would.
+	for _, key := range srv.store.AllKeys() {
 		replicas := newRing.Lookup(key, rf)
-		val, expiryAt, ok := srv.store.GetWithExpiry(key)
+		val, expiryAt, version, tombstone, ok := srv.store.GetEntry(key)
 		if !ok {
-			continue // expired or evicted between Keys() and now
+			continue // expired or evicted between AllKeys() and now
 		}
-		srv.pushToReplicas(key, val, expiryAt, replicas)
+		srv.pushEntryToReplicas(key, val, expiryAt, version, tombstone, replicas)
 	}
 }
 
-// pushToReplicas sends key/val (with its exact absolute expiry) to every
-// address in replicas except this node itself. Unlike replicateSet (used
-// on the write-coordination path, where replicas[0] is always self by
-// construction), the caller here may or may not be replicas[0] — or may
-// no longer be in replicas at all — so every entry is checked rather
-// than assuming a position.
-func (srv *Server) pushToReplicas(key string, val []byte, expiryAt int64, replicas []string) {
+// pushEntryToReplicas sends one entry (live value or tombstone, with its
+// exact version and expiry) to every address in replicas except this
+// node itself. Unlike replicateSet/replicateDel (used on the write-
+// coordination path, where replicas[0] is always self by construction),
+// the caller here may or may not be replicas[0] — or may no longer be in
+// replicas at all — so every entry is checked rather than assuming a
+// position.
+func (srv *Server) pushEntryToReplicas(key string, val []byte, expiryAt int64, version store.Version, tombstone bool, replicas []string) {
 	for _, addr := range replicas {
 		if addr == srv.selfAddr {
 			continue
 		}
-		go srv.sendInternal(addr, "ISET", []byte(key), val, []byte(strconv.FormatInt(expiryAt, 10)))
+		if tombstone {
+			go srv.sendIDel(addr, key, expiryAt, version)
+		} else {
+			go srv.sendISet(addr, key, val, expiryAt, version)
+		}
 	}
 }
 
@@ -268,6 +306,8 @@ func (srv *Server) dispatch(ctx context.Context, w *bufio.Writer, cmd *protocol.
 		return srv.handleGet(w, cmd.Args)
 	case "ITTL":
 		return srv.handleTTL(w, cmd.Args)
+	case "IGETV":
+		return srv.handleIGetV(w, cmd.Args)
 	}
 
 	if key, ok := keyArg(name, cmd.Args); ok {
@@ -278,12 +318,23 @@ func (srv *Server) dispatch(ctx context.Context, w *bufio.Writer, cmd *protocol.
 			}
 			// This node is the primary for key (or the ring has no
 			// entry — treat as local). SET/DEL additionally replicate;
-			// GET/TTL/STATS fall through to local handling below.
+			// TTL/STATS fall through to local handling below. GET only
+			// takes the quorum path when the client asked for R>1 —
+			// R<=1 (the default) is the cheap, always-available M3/M4
+			// single-local-read path, unchanged.
 			switch name {
 			case "SET":
 				return srv.setAndReplicate(w, cmd.Args, replicas)
 			case "DEL":
 				return srv.delAndReplicate(w, cmd.Args, replicas)
+			case "GET":
+				gk, r, gerr := parseGet(cmd.Args)
+				if gerr != nil {
+					return protocol.WriteError(w, gerr.Error())
+				}
+				if r > 1 {
+					return srv.getWithQuorum(ctx, w, gk, r, replicas)
+				}
 			}
 		}
 	}
@@ -419,43 +470,311 @@ func writeReply(w *bufio.Writer, reply *protocol.Reply) error {
 	}
 }
 
-// parseSet extracts (key, val, absolute expiry) from a SET command's args,
-// converting a client's relative "EX seconds" into a fixed instant right
-// here — see Store.SetAt's doc comment for why fixing it once, at the
-// coordinator, matters once that same instant is propagated to replicas.
-func parseSet(args [][]byte) (key string, val []byte, expiryAt int64, err error) {
+// parseSet extracts (key, val, absolute expiry, write-quorum W) from a
+// SET command's args, converting a client's relative "EX seconds" into a
+// fixed instant right here — see Store.SetAt's doc comment for why
+// fixing it once, at the coordinator, matters once that same instant is
+// propagated to replicas. W defaults to 0, meaning "use the fire-and-
+// forget async path" (PLAN.md's M3 default); W>1 requests a synchronous
+// wait for that many total acks (including the local apply) before
+// replying, per PLAN.md §4.6's tunable consistency.
+func parseSet(args [][]byte) (key string, val []byte, expiryAt int64, w int, err error) {
 	if len(args) < 3 {
-		return "", nil, 0, errors.New("SET requires key and value")
+		return "", nil, 0, 0, errors.New("SET requires key and value")
 	}
 	key, val = string(args[1]), args[2]
 
 	for i := 3; i < len(args); i++ {
-		if string(args[i]) == "EX" && i+1 < len(args) {
+		switch string(args[i]) {
+		case "EX":
+			if i+1 >= len(args) {
+				return "", nil, 0, 0, errors.New("EX requires a value")
+			}
 			secs, convErr := strconv.Atoi(string(args[i+1]))
 			if convErr != nil {
-				return "", nil, 0, errors.New("invalid EX seconds")
+				return "", nil, 0, 0, errors.New("invalid EX seconds")
 			}
 			expiryAt = time.Now().Add(time.Duration(secs) * time.Second).UnixNano()
 			i++
+		case "W":
+			if i+1 >= len(args) {
+				return "", nil, 0, 0, errors.New("W requires a value")
+			}
+			n, convErr := strconv.Atoi(string(args[i+1]))
+			if convErr != nil {
+				return "", nil, 0, 0, errors.New("invalid W value")
+			}
+			w = n
+			i++
 		}
 	}
-	return key, val, expiryAt, nil
+	return key, val, expiryAt, w, nil
+}
+
+// parseGet extracts (key, read-quorum R) from a GET command's args. R
+// defaults to 0, meaning "just read locally" (the M3/M4 default, cheap
+// and always available even with no other replicas reachable); R>1
+// requests a quorum read across R replicas with read repair.
+func parseGet(args [][]byte) (key string, r int, err error) {
+	if len(args) < 2 {
+		return "", 0, errors.New("GET requires exactly one key")
+	}
+	key = string(args[1])
+	for i := 2; i < len(args); i++ {
+		if string(args[i]) == "R" && i+1 < len(args) {
+			n, convErr := strconv.Atoi(string(args[i+1]))
+			if convErr != nil {
+				return "", 0, errors.New("invalid R value")
+			}
+			r = n
+			i++
+		}
+	}
+	return key, r, nil
 }
 
 // setAndReplicate applies a client SET locally (this node is the key's
-// primary) and asynchronously propagates it to the remaining replicas.
-// Replication is fire-and-forget: the client gets +OK as soon as the
-// LOCAL write lands, matching PLAN.md §3's "async replication on write"
-// for M3 (a synchronous quorum wait arrives in M6, once there's a reason
-// to want one).
+// primary). With W<=1 (the default), it propagates to the remaining
+// replicas fire-and-forget and replies immediately — PLAN.md's M3
+// "async replication on write". With W>1, it waits (bounded by
+// replicaTimeout) for enough additional replica acks to reach W total
+// acks including the local apply, replying with an error if quorum
+// isn't met in time — PLAN.md §4.6's tunable write consistency.
 func (srv *Server) setAndReplicate(w *bufio.Writer, args [][]byte, replicas []string) error {
-	key, val, expiryAt, err := parseSet(args)
+	key, val, expiryAt, wantW, err := parseSet(args)
 	if err != nil {
 		return protocol.WriteError(w, err.Error())
 	}
-	srv.store.SetAt(key, val, expiryAt)
-	srv.replicateSet(key, val, expiryAt, replicas)
+	version := srv.store.SetAt(key, val, expiryAt)
+
+	targets := replicas[1:]
+	if wantW <= 1 || len(targets) == 0 {
+		srv.replicateSet(key, val, expiryAt, version, replicas)
+		return protocol.WriteSimpleString(w, "OK")
+	}
+	if wantW > len(replicas) {
+		wantW = len(replicas)
+	}
+
+	needed := wantW - 1 // additional acks beyond the local apply, which already counts as 1
+	ackCh := make(chan bool, len(targets))
+	for _, addr := range targets {
+		addr := addr
+		go func() { ackCh <- srv.sendISet(addr, key, val, expiryAt, version) }()
+	}
+
+	acked := 0
+	deadline := time.After(replicaTimeout)
+waitForAcks:
+	for acked < needed {
+		select {
+		case ok := <-ackCh:
+			if ok {
+				acked++
+			}
+		case <-deadline:
+			break waitForAcks
+		}
+	}
+
+	if acked < needed {
+		return protocol.WriteError(w, fmt.Sprintf("write quorum not met: got %d/%d replica acks (W=%d)", acked+1, wantW, wantW))
+	}
 	return protocol.WriteSimpleString(w, "OK")
+}
+
+// reading is one replica's answer for a key during a quorum read:
+// exists=false means that replica cleanly reported "I don't have this
+// key" (a real, transport-successful answer, not a failure) — the
+// distinction matters because a non-existent key must still lose to a
+// replica that DOES have a live or tombstoned entry when picking the
+// winner.
+type reading struct {
+	addr      string
+	val       []byte
+	expiryAt  int64
+	version   store.Version
+	tombstone bool
+	exists    bool
+}
+
+// getWithQuorum coordinates an R-replica read: this node's own local
+// entry always counts as one response; it queries the other replicas via
+// IGETV (an internal, version-carrying GET) in parallel, waits for
+// enough of them to reach R total responses (bounded by replicaTimeout),
+// picks the highest-versioned entry among everyone who actually has one,
+// and — this is read repair — pushes that winning entry to any replica
+// that responded with something older or with nothing at all. It only
+// runs when a client explicitly asks for R>1; PLAN.md §11 Q4 walks
+// through why R+W>N guarantees a read always overlaps the latest
+// acknowledged write.
+func (srv *Server) getWithQuorum(ctx context.Context, w *bufio.Writer, key string, wantR int, replicas []string) error {
+	if wantR > len(replicas) {
+		wantR = len(replicas)
+	}
+
+	val, expiryAt, version, tombstone, ok := srv.store.GetEntry(key)
+	readings := []reading{{addr: srv.selfAddr, val: val, expiryAt: expiryAt, version: version, tombstone: tombstone, exists: ok}}
+
+	targets := replicas[1:]
+	if wantR > 1 && len(targets) > 0 {
+		type result struct {
+			r         reading
+			responded bool
+		}
+		resCh := make(chan result, len(targets))
+		rctx, cancel := context.WithTimeout(ctx, replicaTimeout)
+		defer cancel()
+
+		for _, addr := range targets {
+			addr := addr
+			go func() {
+				rd, err := srv.fetchEntry(rctx, addr, key)
+				if err != nil {
+					resCh <- result{responded: false}
+					return
+				}
+				resCh <- result{r: rd, responded: true}
+			}()
+		}
+
+		needed := wantR - 1
+		got := 0
+		deadline := time.After(replicaTimeout)
+	waitForResponses:
+		for got < needed {
+			select {
+			case res := <-resCh:
+				if res.responded {
+					readings = append(readings, res.r)
+					got++
+				}
+			case <-deadline:
+				break waitForResponses
+			}
+		}
+		if got < needed {
+			return protocol.WriteError(w, fmt.Sprintf("read quorum not met: got %d/%d replica responses (R=%d)", got+1, wantR, wantR))
+		}
+	}
+
+	var winner *reading
+	for i := range readings {
+		if !readings[i].exists {
+			continue
+		}
+		if winner == nil || winner.version.Less(readings[i].version) {
+			winner = &readings[i]
+		}
+	}
+
+	if winner != nil {
+		for _, r := range readings {
+			if r.addr == winner.addr {
+				continue
+			}
+			if !r.exists || r.version.Less(winner.version) {
+				go srv.repair(r.addr, key, *winner)
+			}
+		}
+	}
+
+	if winner == nil || winner.tombstone {
+		return protocol.WriteBulkString(w, nil)
+	}
+	return protocol.WriteBulkString(w, winner.val)
+}
+
+// repair pushes the winning entry from a quorum read to a replica whose
+// answer was stale or missing — the read-repair half of PLAN.md §4.6:
+// "any responder disagrees -> fire background read repair."
+func (srv *Server) repair(addr, key string, winner reading) {
+	if winner.tombstone {
+		srv.sendIDel(addr, key, winner.expiryAt, winner.version)
+	} else {
+		srv.sendISet(addr, key, winner.val, winner.expiryAt, winner.version)
+	}
+}
+
+// fetchEntry asks addr for key's full versioned entry via the internal
+// IGETV command, used only for quorum reads and read repair.
+func (srv *Server) fetchEntry(ctx context.Context, addr, key string) (reading, error) {
+	reply, err := srv.tryForward(ctx, addr, "IGETV", [][]byte{[]byte("IGETV"), []byte(key)})
+	if err != nil {
+		return reading{}, err
+	}
+	if reply.Type == protocol.ReplyError {
+		return reading{}, errors.New(reply.Str)
+	}
+	if reply.IsNil {
+		return reading{addr: addr, exists: false}, nil
+	}
+	val, expiryAt, version, tombstone, err := decodeEntry(reply.Bulk)
+	if err != nil {
+		return reading{}, err
+	}
+	return reading{addr: addr, val: val, expiryAt: expiryAt, version: version, tombstone: tombstone, exists: true}, nil
+}
+
+// entryHeaderLen is the fixed-width binary header encodeEntry/decodeEntry
+// use to pack a full versioned entry into one bulk-string reply: 1 byte
+// tombstone flag + 20-digit expiry + 20-digit version-Ms + 5-digit
+// version-Node, followed directly by the raw (possibly binary) value.
+// Fixed-width, not a text delimiter, because the value itself is
+// arbitrary bytes and could legitimately contain any delimiter character.
+const entryHeaderLen = 1 + 20 + 20 + 5
+
+func encodeEntry(val []byte, expiryAt int64, version store.Version, tombstone bool) []byte {
+	tomb := byte('0')
+	if tombstone {
+		tomb = '1'
+	}
+	buf := make([]byte, 0, entryHeaderLen+len(val))
+	buf = append(buf, tomb)
+	buf = append(buf, []byte(fmt.Sprintf("%020d", expiryAt))...)
+	buf = append(buf, []byte(fmt.Sprintf("%020d", version.Ms))...)
+	buf = append(buf, []byte(fmt.Sprintf("%05d", version.Node))...)
+	buf = append(buf, val...)
+	return buf
+}
+
+func decodeEntry(buf []byte) (val []byte, expiryAt int64, version store.Version, tombstone bool, err error) {
+	if len(buf) < entryHeaderLen {
+		return nil, 0, store.Version{}, false, fmt.Errorf("malformed entry payload: too short")
+	}
+	tombstone = buf[0] == '1'
+	expiryAt, err = strconv.ParseInt(string(buf[1:21]), 10, 64)
+	if err != nil {
+		return nil, 0, store.Version{}, false, fmt.Errorf("malformed entry expiry: %w", err)
+	}
+	ms, err := strconv.ParseInt(string(buf[21:41]), 10, 64)
+	if err != nil {
+		return nil, 0, store.Version{}, false, fmt.Errorf("malformed entry version: %w", err)
+	}
+	node, err := strconv.Atoi(string(buf[41:46]))
+	if err != nil {
+		return nil, 0, store.Version{}, false, fmt.Errorf("malformed entry node: %w", err)
+	}
+	if len(buf) > entryHeaderLen {
+		val = buf[entryHeaderLen:]
+	}
+	return val, expiryAt, store.Version{Ms: ms, Node: uint16(node)}, tombstone, nil
+}
+
+// handleIGetV implements: IGETV key
+// Internal-only: returns key's full versioned entry (or a nil bulk
+// string if entirely absent), for quorum reads and read repair — unlike
+// IGET/GET, this exposes tombstones and version metadata rather than
+// treating a tombstone as a plain miss.
+func (srv *Server) handleIGetV(w *bufio.Writer, args [][]byte) error {
+	if len(args) != 2 {
+		return protocol.WriteError(w, "IGETV requires exactly one key")
+	}
+	val, expiryAt, version, tombstone, ok := srv.store.GetEntry(string(args[1]))
+	if !ok {
+		return protocol.WriteBulkString(w, nil)
+	}
+	return protocol.WriteBulkString(w, encodeEntry(val, expiryAt, version, tombstone))
 }
 
 func (srv *Server) delAndReplicate(w *bufio.Writer, args [][]byte, replicas []string) error {
@@ -463,45 +782,143 @@ func (srv *Server) delAndReplicate(w *bufio.Writer, args [][]byte, replicas []st
 		return protocol.WriteError(w, "DEL requires exactly one key")
 	}
 	key := string(args[1])
-	srv.store.Delete(key)
-	srv.replicateDel(key, replicas)
+	version, expiryAt := srv.store.Delete(key)
+	srv.replicateDel(key, expiryAt, version, replicas)
 	return protocol.WriteSimpleString(w, "OK")
 }
 
 // replicateSet and replicateDel push a write to every OTHER node in
 // replicas (replicas[0] is this node itself, the primary, which already
-// applied the write locally). Each target gets its own goroutine and a
-// bounded timeout; a failed replica is simply logged; a real coordinator
-// would additionally queue a hint for it to catch up on later — hinted
-// handoff is PLAN.md's M6 scope, once read repair exists to make the
-// eventually-consistent story fully honest.
-func (srv *Server) replicateSet(key string, val []byte, expiryAt int64, replicas []string) {
+// applied the write locally), carrying the EXACT version the local
+// apply used — so the receiving replica's ApplyIfNewer compares against
+// a real version, not one it would have to invent. Each target gets its
+// own goroutine and a bounded timeout; a failed replica is simply
+// logged — the fallback in that case is hinted handoff queuing the
+// write for later redelivery (below) plus this node's own next
+// Rebalance pass, which will re-push the same version (a no-op if it
+// already landed, thanks to idempotent apply).
+func (srv *Server) replicateSet(key string, val []byte, expiryAt int64, version store.Version, replicas []string) {
 	for _, addr := range replicas[1:] {
-		go srv.sendInternal(addr, "ISET", []byte(key), val, []byte(strconv.FormatInt(expiryAt, 10)))
+		go srv.sendISet(addr, key, val, expiryAt, version)
 	}
 }
 
-func (srv *Server) replicateDel(key string, replicas []string) {
+func (srv *Server) replicateDel(key string, expiryAt int64, version store.Version, replicas []string) {
 	for _, addr := range replicas[1:] {
-		go srv.sendInternal(addr, "IDEL", []byte(key))
+		go srv.sendIDel(addr, key, expiryAt, version)
 	}
 }
 
-func (srv *Server) sendInternal(addr, cmdName string, keyAndArgs ...[]byte) {
+// sendISet and sendIDel deliver one versioned write/tombstone to addr and
+// report whether it succeeded, queueing a hint on failure either way.
+// The returned bool is what lets a quorum write (setAndReplicate with
+// W>1) count real acks: fire-and-forget call sites simply discard it.
+func (srv *Server) sendISet(addr, key string, val []byte, expiryAt int64, version store.Version) bool {
+	ok := srv.sendInternal(addr, "ISET",
+		[]byte(key), val,
+		[]byte(strconv.FormatInt(expiryAt, 10)),
+		[]byte(strconv.FormatInt(version.Ms, 10)),
+		[]byte(strconv.Itoa(int(version.Node))),
+	)
+	if !ok {
+		srv.queueHint(addr, hint{key: key, val: val, expiryAt: expiryAt, version: version, tombstone: false})
+	}
+	return ok
+}
+
+func (srv *Server) sendIDel(addr, key string, expiryAt int64, version store.Version) bool {
+	ok := srv.sendInternal(addr, "IDEL",
+		[]byte(key),
+		[]byte(strconv.FormatInt(expiryAt, 10)),
+		[]byte(strconv.FormatInt(version.Ms, 10)),
+		[]byte(strconv.Itoa(int(version.Node))),
+	)
+	if !ok {
+		srv.queueHint(addr, hint{key: key, expiryAt: expiryAt, version: version, tombstone: true})
+	}
+	return ok
+}
+
+// queueHint buffers a failed delivery for addr, dropping the oldest
+// queued hint for that target if it's already at capacity.
+func (srv *Server) queueHint(addr string, h hint) {
+	srv.hintsMu.Lock()
+	defer srv.hintsMu.Unlock()
+
+	if srv.hints == nil {
+		srv.hints = make(map[string][]hint)
+	}
+	q := srv.hints[addr]
+	if len(q) >= maxHintsPerTarget {
+		q = q[1:]
+		srv.hintDrops.Add(1)
+	}
+	srv.hints[addr] = append(q, h)
+}
+
+// DrainHints attempts redelivery of every hint queued for addr — call
+// this when addr is observed alive again (main.go's gossip OnChange
+// hook calls it alongside Rebalance on every ring change). Hints and
+// rebalancing are complementary: a hint replays exactly what THIS node
+// tried and failed to send; Rebalance is the broader "resync everything
+// I currently hold" pass that also covers keys this node never directly
+// wrote but should still push. A hint that fails to redeliver is
+// requeued (up to the cap) rather than dropped, so persistent
+// unreachability degrades gracefully instead of losing it outright.
+func (srv *Server) DrainHints(addr string) {
+	srv.hintsMu.Lock()
+	pending := srv.hints[addr]
+	delete(srv.hints, addr)
+	srv.hintsMu.Unlock()
+
+	if len(pending) == 0 {
+		return
+	}
+	log.Printf("server: draining %d queued hint(s) for %s", len(pending), addr)
+	for _, h := range pending {
+		if h.tombstone {
+			srv.sendIDel(addr, h.key, h.expiryAt, h.version)
+		} else {
+			srv.sendISet(addr, h.key, h.val, h.expiryAt, h.version)
+		}
+	}
+}
+
+// HintsQueued reports how many hints are currently buffered across all
+// targets — for tests and future /status introspection (M7).
+func (srv *Server) HintsQueued() int {
+	srv.hintsMu.Lock()
+	defer srv.hintsMu.Unlock()
+	n := 0
+	for _, q := range srv.hints {
+		n += len(q)
+	}
+	return n
+}
+
+// sendInternal delivers one internal command and reports whether it
+// succeeded. Failure is expected and routine (the target is down — the
+// whole reason replication is fire-and-forget rather than blocking the
+// client) so it's logged, not treated as an error the caller must
+// propagate; callers that want to remember a failed delivery for later
+// (hinted handoff) act on the returned bool themselves.
+func (srv *Server) sendInternal(addr, cmdName string, keyAndArgs ...[]byte) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), replicaTimeout)
 	defer cancel()
 
 	args := append([][]byte{[]byte(cmdName)}, keyAndArgs...)
 	if _, err := srv.tryForward(ctx, addr, cmdName, args); err != nil {
 		log.Printf("server: replicate %s to %s: %v", cmdName, addr, err)
+		return false
 	}
+	return true
 }
 
-// handleSet implements: SET key val [EX seconds]
-// Used when this node has no ring installed (standalone) or is otherwise
-// handling the key with no replication in play.
+// handleSet implements: SET key val [EX seconds] [W n]
+// Used when this node has no ring installed (standalone) — there's only
+// ever one copy, so W is accepted but meaningless here.
 func (srv *Server) handleSet(w *bufio.Writer, args [][]byte) error {
-	key, val, expiryAt, err := parseSet(args)
+	key, val, expiryAt, _, err := parseSet(args)
 	if err != nil {
 		return protocol.WriteError(w, err.Error())
 	}
@@ -509,14 +926,19 @@ func (srv *Server) handleSet(w *bufio.Writer, args [][]byte) error {
 	return protocol.WriteSimpleString(w, "OK")
 }
 
-// handleGet implements: GET key (and, identically, IGET key — the
+// handleGet implements: GET key [R n] (and, identically, IGET key — the
 // internal variant used by read-fallback and by a secondary answering
-// for itself; a GET is a GET regardless of why this node is answering it).
+// for itself; a GET is a GET regardless of why this node is answering
+// it). This is the cheap single-local-read path; an R>1 quorum read is
+// intercepted earlier in dispatch and handled by getWithQuorum instead —
+// R is parsed here only so its presence doesn't fail argument-count
+// validation on the R<=1 (default) path.
 func (srv *Server) handleGet(w *bufio.Writer, args [][]byte) error {
-	if len(args) != 2 {
-		return protocol.WriteError(w, "GET requires exactly one key")
+	key, _, err := parseGet(args)
+	if err != nil {
+		return protocol.WriteError(w, err.Error())
 	}
-	val, ok := srv.store.Get(string(args[1]))
+	val, ok := srv.store.Get(key)
 	if !ok {
 		return protocol.WriteBulkString(w, nil)
 	}
@@ -547,30 +969,57 @@ func (srv *Server) handleTTL(w *bufio.Writer, args [][]byte) error {
 	return protocol.WriteInt(w, int64(ttl/time.Second))
 }
 
-// handleISet implements: ISET key val absExpiryUnixNano
-// Internal-only: a coordinator replicating a SET to this node as one of a
-// key's replicas. Always applies to the LOCAL store, no ring check — see
-// dispatch's doc comment for why.
+// handleISet implements: ISET key val absExpiryUnixNano versionMs versionNode
+// Internal-only: a coordinator (or a rebalance/hint replay) delivering a
+// versioned write to this node as one of a key's replicas. Applies via
+// ApplyIfNewer — "apply if newer" — no ring check, no forwarding: see
+// dispatch's doc comment for why internal commands always target the
+// local store directly.
 func (srv *Server) handleISet(w *bufio.Writer, args [][]byte) error {
-	if len(args) != 4 {
-		return protocol.WriteError(w, "ISET requires key, value, and absolute expiry")
+	if len(args) != 6 {
+		return protocol.WriteError(w, "ISET requires key, value, absolute expiry, and version")
 	}
 	key, val := string(args[1]), args[2]
-	expiryAt, err := strconv.ParseInt(string(args[3]), 10, 64)
+	version, expiryAt, err := parseVersionedArgs(args[3], args[4], args[5])
 	if err != nil {
-		return protocol.WriteError(w, "invalid absolute expiry")
+		return protocol.WriteError(w, err.Error())
 	}
-	srv.store.SetAt(key, val, expiryAt)
+	srv.store.ApplyIfNewer(key, val, expiryAt, version, false)
 	return protocol.WriteSimpleString(w, "OK")
 }
 
-// handleIDel implements: IDEL key (internal-only counterpart to ISET)
+// handleIDel implements: IDEL key absExpiryUnixNano versionMs versionNode
+// (internal-only counterpart to ISET — a versioned tombstone, not a hard
+// delete, applied the same "if newer" way).
 func (srv *Server) handleIDel(w *bufio.Writer, args [][]byte) error {
-	if len(args) != 2 {
-		return protocol.WriteError(w, "IDEL requires exactly one key")
+	if len(args) != 5 {
+		return protocol.WriteError(w, "IDEL requires key, absolute expiry, and version")
 	}
-	srv.store.Delete(string(args[1]))
+	key := string(args[1])
+	version, expiryAt, err := parseVersionedArgs(args[2], args[3], args[4])
+	if err != nil {
+		return protocol.WriteError(w, err.Error())
+	}
+	srv.store.ApplyIfNewer(key, nil, expiryAt, version, true)
 	return protocol.WriteSimpleString(w, "OK")
+}
+
+// parseVersionedArgs decodes the (expiryAt, versionMs, versionNode) triple
+// shared by ISET and IDEL's wire formats.
+func parseVersionedArgs(expiryAtArg, versionMsArg, versionNodeArg []byte) (version store.Version, expiryAt int64, err error) {
+	expiryAt, err = strconv.ParseInt(string(expiryAtArg), 10, 64)
+	if err != nil {
+		return store.Version{}, 0, fmt.Errorf("invalid absolute expiry")
+	}
+	ms, err := strconv.ParseInt(string(versionMsArg), 10, 64)
+	if err != nil {
+		return store.Version{}, 0, fmt.Errorf("invalid version timestamp")
+	}
+	node, err := strconv.Atoi(string(versionNodeArg))
+	if err != nil {
+		return store.Version{}, 0, fmt.Errorf("invalid version node")
+	}
+	return store.Version{Ms: ms, Node: uint16(node)}, expiryAt, nil
 }
 
 // handleStats implements: STATS

@@ -2,18 +2,21 @@
 
 *A self-healing distributed cache, built from scratch in Go.*
 
-**Status: M5 — zero-downtime rejoin + rebalancing. Core spec (M0–M5)
-complete.** Nodes run SWIM-lite gossip over UDP to detect failures and
-rebuild the hash ring automatically (M4); on every ring change, any node
-holding a copy of a key pushes it to that key's current replica set, so a
-crashed-and-restarted node (no persistence, deliberately) gets its data
-back with zero operator action. Verified against real processes: killed
-a node mid-cluster, confirmed live reads kept succeeding throughout,
-restarted it from scratch, and watched its exact original key count
-reappear via automatic gossip-triggered rebalancing — direct reads
-against the revived node succeeded from its own local store, not via
-fallback. See [`PLAN.md`](../HYDRACACHE_PLAN.md) for the full
-architecture, milestone schedule (M0–M8), and design-decision rationale.
+**Status: M6 — tunable quorum consistency, read repair, hinted handoff.**
+Default replication factor is now 3. Every write/tombstone carries a
+hybrid-logical-clock version, applied everywhere via one "apply if newer"
+rule — replication, rebalancing, and hint replay all reduce to it, which
+is what makes redelivering the same write twice always safe. `SET ... W n`
+waits for a real write quorum instead of firing-and-forgetting; `GET ... R n`
+queries R replicas, returns the highest-versioned answer, and repairs
+any replica that responded stale — proven with a scripted test showing a
+stale read is possible under R=1 but impossible under R=2. Deletes are
+versioned tombstones, not hard removes, so they can't be resurrected by
+a stale write or a rebalance push arriving late. Failed replica
+deliveries queue as hints and redeliver automatically once gossip
+reports the target alive again. See [`PLAN.md`](../HYDRACACHE_PLAN.md)
+for the full architecture, milestone schedule (M0–M8), and design-
+decision rationale.
 
 ## Pitch
 
@@ -30,15 +33,17 @@ you need it, eventual when you need speed.
 ```
 cmd/hydracache/      node binary: flags for standalone or clustered mode
 internal/store/      sharded (256-way), TTL-aware, LRU-evicting KV store;
-                     Keys()/GetWithExpiry() power the rebalance scan
+                     HLC-versioned "apply if newer" write path; deletes
+                     are versioned tombstones (auto-reclaimed via the
+                     existing TTL sweeper), not hard removes
 internal/protocol/   hand-rolled RESP-like wire codec (SET/GET/DEL/TTL/STATS)
 internal/server/     goroutine-per-connection TCP server; any-node
-                     forwarding to a key's replica set (SetRing +
-                     SetReplicationFactor); primary coordinates writes
-                     and async-replicates to secondaries; reads fall
-                     back to a secondary if the primary is unreachable;
-                     Rebalance() pushes locally-held keys to every
-                     current replica on a ring change (M5)
+                     forwarding to a key's replica set; tunable
+                     SET...W/GET...R quorum with read repair; versioned
+                     tombstoned DEL; hinted handoff on failed replica
+                     delivery, drained on gossip revival; Rebalance()
+                     anti-entropy syncs live values AND tombstones to
+                     every current replica on a ring change
 internal/ring/       consistent hashing with ~150 virtual nodes/physical
                      node; immutable snapshots swapped via atomic.Pointer
 internal/cluster/    SWIM-lite membership over UDP: pure precedence state

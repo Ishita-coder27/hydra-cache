@@ -97,32 +97,45 @@ func (s *shard) evictLocked() {
 	}
 }
 
-// set stores val under key with an already-computed absolute expiry
-// (0 = no expiry). Taking an absolute instant rather than a relative TTL
-// means the caller (Store.Set) fixes the expiry ONCE regardless of which
-// shard or replica later applies it — see Store.SetAt's doc comment for
-// why that matters once replication is in play.
-func (s *shard) set(key string, val []byte, expiryAt int64, v Version) {
+// applyIfNewer is the ONE mutation path for both live values and
+// tombstones: it applies (key, val, expiryAt, version, tombstone) only if
+// version is strictly newer than whatever this shard currently holds for
+// key, and reports whether it applied. This is PLAN.md §4.6's "universal
+// invariant" — replication, hinted-handoff replay, and rebalance pushes
+// all reduce to "apply if newer", which is exactly what makes redelivery
+// (a hint replayed twice, a rebalance push racing a fresher client write)
+// safe: applying the same or an older version a second time is a no-op,
+// never a regression.
+//
+// expiryAt is an already-computed absolute instant (0 = no expiry) rather
+// than a relative TTL, so every replica that applies the same version
+// agrees on the same expiry instant regardless of when each one receives
+// it — see Store.SetAt's doc comment.
+func (s *shard) applyIfNewer(key string, val []byte, expiryAt int64, v Version, tombstone bool) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	if old, ok := s.items[key]; ok {
+		if !old.version.Less(v) {
+			return false // incoming is stale (same-or-older version); ignore
+		}
 		s.bytes -= old.size()
 		old.val = val
 		old.version = v
 		old.expiryAt = expiryAt
-		old.tombstone = false
+		old.tombstone = tombstone
 		s.bytes += old.size()
 		s.touch(old)
 		s.evictLocked()
-		return
+		return true
 	}
 
-	e := &entry{key: key, val: val, version: v, expiryAt: expiryAt}
+	e := &entry{key: key, val: val, version: v, expiryAt: expiryAt, tombstone: tombstone}
 	s.items[key] = e
 	s.bytes += e.size()
 	s.pushFront(e)
 	s.evictLocked()
+	return true
 }
 
 func (s *shard) get(key string) ([]byte, bool) {
@@ -199,21 +212,64 @@ func (s *shard) keys() []string {
 	return out
 }
 
-// delete removes key outright. M1 has no replication, so a plain delete is
-// correct here; M6 replaces this with a versioned tombstone (see
-// PLAN.md §4.6) so that DEL propagates safely instead of getting
-// resurrected by a concurrent write racing the replicated delete.
-func (s *shard) delete(key string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+// allKeys returns every non-expired key, INCLUDING tombstones — unlike
+// keys(), which is the public "what live data do I have" API. Anti-
+// entropy (rebalancing, M6) needs tombstones included: a revived node
+// that only received live values would never learn about a deletion it
+// missed while dead, and could have the deleted key silently
+// resurrected by a stale copy elsewhere. Syncing tombstones the same way
+// as live values is what closes that gap.
+func (s *shard) allKeys() []string {
+	now := time.Now().UnixNano()
 
-	e, ok := s.items[key]
-	if !ok {
-		return
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	out := make([]string, 0, len(s.items))
+	for k, e := range s.items {
+		if !e.expired(now) {
+			out = append(out, k)
+		}
 	}
-	s.unlink(e)
-	delete(s.items, key)
-	s.bytes -= e.size()
+	return out
+}
+
+// getEntry reads everything about key needed to replicate or repair it
+// elsewhere: value, expiry, version, and tombstone status. Unlike get()
+// and getWithExpiry(), a live tombstone (not yet past tombstoneTTL) is
+// returned rather than treated as absent — anti-entropy needs to see and
+// propagate tombstones, not just live values.
+func (s *shard) getEntry(key string) (val []byte, expiryAt int64, version Version, tombstone bool, ok bool) {
+	now := time.Now().UnixNano()
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	e, found := s.items[key]
+	if !found || e.expired(now) {
+		return nil, 0, Version{}, false, false
+	}
+	return e.val, e.expiryAt, e.version, e.tombstone, true
+}
+
+// liveCount returns the number of entries that are neither tombstones nor
+// expired — the number Stats().Keys should report. A plain len(s.items)
+// would also count tombstones still waiting out their TTL, which would
+// make deleted keys appear to linger in STATS long after a client's DEL
+// succeeded.
+func (s *shard) liveCount() int {
+	now := time.Now().UnixNano()
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	n := 0
+	for _, e := range s.items {
+		if !e.tombstone && !e.expired(now) {
+			n++
+		}
+	}
+	return n
 }
 
 // removeExpiredLocked deletes an entry found to be past its TTL. Caller

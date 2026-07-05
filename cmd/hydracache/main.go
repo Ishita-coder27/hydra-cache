@@ -1,10 +1,11 @@
 // Command hydracache runs a single HydraCache cluster node.
 //
-// M5 status: gossip-driven failure detection (M4) plus rebalancing on
-// every ring change — a node that crashes and restarts (no persistence,
-// deliberately) gets its data pushed back to it automatically by
-// whichever peers still hold copies, with zero operator action. See
-// PLAN.md for the full milestone schedule.
+// M6 status: tunable quorum consistency (SET ... W n / GET ... R n) with
+// read repair, versioned tombstoned deletes, and hinted handoff on top
+// of M4's gossip failure detection and M5's rebalancing. Default
+// replication factor is 3, per PLAN.md's staged RF=2 (M3) -> RF=3 (M6)
+// plan — R+W>N=3 (e.g. R=2,W=2) now gives a real quorum overlap
+// guarantee. See PLAN.md for the full milestone schedule.
 package main
 
 import (
@@ -34,7 +35,7 @@ func main() {
 	peers := flag.String("peers", "", "comma-separated advertise addresses of all cluster nodes, including this one (empty = standalone, no ring)")
 	gossipPortOffset := flag.Int("gossip-port-offset", 1, "gossip (control plane, UDP) port = data plane port + this offset")
 	vnodes := flag.Int("vnodes", ring.DefaultVirtualNodes, "virtual nodes per physical node on the hash ring")
-	replicationFactor := flag.Int("replication-factor", 2, "number of distinct nodes each key is stored on (1 = no replication)")
+	replicationFactor := flag.Int("replication-factor", 3, "number of distinct nodes each key is stored on (1 = no replication)")
 	maxBytes := flag.Int64("max-bytes", 64<<20, "approximate total cache capacity in bytes")
 	nodeID := flag.Uint("node-id", 0, "this node's id, used to stamp write versions")
 	showVersion := flag.Bool("version", false, "print version and exit")
@@ -122,6 +123,15 @@ func main() {
 		// has copies. Runs in its own goroutine because OnChange must not
 		// block the gossiper, and a full local-key scan can take a moment.
 		go srv.Rebalance(r)
+
+		// Drain any hints queued for nodes that are alive again — this is
+		// what actually delivers writes that failed while their target
+		// was down, faster than waiting for the next broad Rebalance
+		// pass to happen to re-push the same key. A no-op per address
+		// with nothing queued for it.
+		for _, addr := range aliveTCP {
+			go srv.DrainHints(addr)
+		}
 	}
 	gossiper.OnChange = rebuildRing
 	rebuildRing(membership.AliveAddrs()) // seed the initial (optimistic) ring before probing has run

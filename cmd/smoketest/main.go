@@ -68,6 +68,12 @@ func main() {
 			os.Exit(2)
 		}
 		doStats(strings.Split(os.Args[2], ","))
+	case "quorum":
+		if len(os.Args) < 3 {
+			fmt.Fprintln(os.Stderr, "usage: smoketest quorum <port>")
+			os.Exit(2)
+		}
+		doQuorum(os.Args[2])
 	default:
 		fmt.Fprintf(os.Stderr, "unknown mode %q\n", os.Args[1])
 		os.Exit(2)
@@ -139,6 +145,37 @@ func doLoad(ports []string, duration time.Duration, reqPerSec int) {
 	if failed > 0 {
 		os.Exit(1)
 	}
+}
+
+// doQuorum exercises M6's quorum SET/GET against a real running cluster
+// through one node (any node works — it forwards to the real coordinator
+// itself). Not a substitute for internal/server/quorum_test.go's
+// controlled scenarios (this can't force a real replica divergence
+// without literally killing a process mid-run), but it proves the wire
+// protocol and the W/R plumbing work end to end against the compiled
+// binary, not just in-process.
+func doQuorum(port string) {
+	tr := transport.NewTCP()
+	ctx := context.Background()
+	addr := "127.0.0.1:" + port
+
+	c, err := client.Dial(ctx, tr, addr)
+	must(err)
+	defer c.Close()
+
+	fmt.Println("SetW(key, val, W=3)...")
+	must(c.SetW("qkey", []byte("qval"), 0, 3))
+	fmt.Println("  OK — quorum write acknowledged by W=3 replicas")
+
+	fmt.Println("GetR(key, R=3)...")
+	got, err := c.GetR("qkey", 3)
+	must(err)
+	fmt.Printf("  got %q\n", got)
+	if string(got) != "qval" {
+		fmt.Fprintf(os.Stderr, "MISMATCH: want qval\n")
+		os.Exit(1)
+	}
+	fmt.Println("quorum round-trip OK")
 }
 
 func doStats(ports []string) {

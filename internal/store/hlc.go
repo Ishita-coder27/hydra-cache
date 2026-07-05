@@ -56,3 +56,21 @@ func (c *Clock) Now() Version {
 	c.lastMs = now
 	return Version{Ms: now, Node: c.nodeID}
 }
+
+// Witness ratchets this clock forward past an externally observed
+// timestamp, without producing a Version of its own. This is the other
+// half of the standard HLC algorithm: Now() alone only protects against
+// THIS node's clock going backwards or repeating; Witness protects
+// against a coordinator whose physical clock lags a peer's from
+// generating a "new" write that a receiving replica would (correctly, by
+// the version-comparison rule) reject as stale. Every replicated write,
+// hint, or rebalance push this node receives should witness the version
+// it carried, so this node's own future writes always sort after
+// anything it has ever seen.
+func (c *Clock) Witness(ms int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if ms > c.lastMs {
+		c.lastMs = ms
+	}
+}

@@ -184,17 +184,17 @@ func TestLRUOrderRespected(t *testing.T) {
 	sh := newShard(64) // tiny: room for ~3 ten-byte entries ("k#" + "0123456789")
 
 	v := Version{}
-	sh.set("a", []byte("0123456789"), 0, v) // 11 bytes
-	sh.set("b", []byte("0123456789"), 0, v) // 11 bytes
-	sh.set("c", []byte("0123456789"), 0, v) // 11 bytes
-	sh.set("d", []byte("0123456789"), 0, v) // 11 bytes -> 44 bytes, still under 64
+	sh.applyIfNewer("a", []byte("0123456789"), 0, v, false) // 11 bytes
+	sh.applyIfNewer("b", []byte("0123456789"), 0, v, false) // 11 bytes
+	sh.applyIfNewer("c", []byte("0123456789"), 0, v, false) // 11 bytes
+	sh.applyIfNewer("d", []byte("0123456789"), 0, v, false) // 11 bytes -> 44 bytes, still under 64
 
 	// Touch "a" so it becomes MRU; "b" is now the least recently used.
 	sh.get("a")
 
 	// Push bytes over budget: this insert should evict "b" (LRU), not "a".
-	sh.set("e", []byte("0123456789"), 0, v)
-	sh.set("f", []byte("0123456789"), 0, v)
+	sh.applyIfNewer("e", []byte("0123456789"), 0, v, false)
+	sh.applyIfNewer("f", []byte("0123456789"), 0, v, false)
 
 	if _, ok := sh.items["a"]; !ok {
 		t.Error("recently-touched key \"a\" was evicted; want it protected")
