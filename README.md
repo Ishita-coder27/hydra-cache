@@ -2,13 +2,16 @@
 
 *A self-healing distributed cache, built from scratch in Go.*
 
-**Status: M3 — replication.** Each key lives on `-replication-factor`
-(default 2) distinct nodes; writes propagate asynchronously to secondaries,
-and reads fall back to a secondary if the primary is unreachable. Killing
-any single node still loses zero reads. Automatic failure *detection* and
-write rerouting (no more manual `-replication-factor`/dead-primary-fails-
-writes) land in M4-M5. See [`PLAN.md`](../HYDRACACHE_PLAN.md) for the full
-architecture, milestone schedule (M0–M8), and design-decision rationale.
+**Status: M4 — gossip failure detection.** Nodes run a SWIM-lite protocol
+over UDP (probe → indirect probe → SUSPECT → DEAD, with incarnation-based
+refutation) and automatically rebuild the hash ring the moment a peer is
+declared dead — no operator, no manual `-peers` edit. Verified against
+the real binary: `kill`-ing a node's process mid-traffic under 500 req/s
+of load produces **zero failed requests** (only retries) while the
+survivors detect it and reroute within a few seconds. Zero-downtime
+rejoin/rebalancing on a node's return lands in M5. See
+[`PLAN.md`](../HYDRACACHE_PLAN.md) for the full architecture, milestone
+schedule (M0–M8), and design-decision rationale.
 
 ## Pitch
 
@@ -33,6 +36,11 @@ internal/server/     goroutine-per-connection TCP server; any-node
                      back to a secondary if the primary is unreachable
 internal/ring/       consistent hashing with ~150 virtual nodes/physical
                      node; immutable snapshots swapped via atomic.Pointer
+internal/cluster/    SWIM-lite membership over UDP: pure precedence state
+                     machine (membership.go, fully unit-testable with no
+                     sockets) + the gossip protocol driving it
+                     (gossip.go) — probe, indirect probe, suspicion
+                     timeout, self-refutation, epidemic dissemination
 internal/transport/  network abstraction — real TCP (real.go) and an
                      in-memory simulated transport (sim.go) used by every
                      test above, plus the future chaos harness
@@ -60,12 +68,17 @@ printf '*3\r\n$3\r\nSET\r\n$3\r\nfoo\r\n$3\r\nbar\r\n' | nc localhost 7001
 printf '*2\r\n$3\r\nGET\r\n$3\r\nfoo\r\n'             | nc localhost 7003
 ```
 
-Or run several nodes locally without Docker:
+Or run several nodes locally without Docker (gossip runs automatically on
+the data-plane port + 1, e.g. TCP :7001 pairs with gossip UDP :7002):
 
 ```sh
 go run ./cmd/hydracache -addr=:7001 -advertise-addr=127.0.0.1:7001 -peers=127.0.0.1:7001,127.0.0.1:7002 -node-id=1
 go run ./cmd/hydracache -addr=:7002 -advertise-addr=127.0.0.1:7002 -peers=127.0.0.1:7001,127.0.0.1:7002 -node-id=2
 ```
+
+Kill one node's process and watch the other's log — within a few seconds
+you'll see `SUSPECT`, then `DEAD`, then an automatic ring rebuild, with no
+config change and no restart of the survivors.
 
 Via [Task](https://taskfile.dev/):
 
